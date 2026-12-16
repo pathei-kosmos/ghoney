@@ -18,8 +18,14 @@ func firstXMLMatch(sources []detectionSource) (detectionMatch, bool) {
 			if !strings.Contains(variant, "<") {
 				continue
 			}
-			if isXMLAttack(variant) || source.name == "decoded JSON body" && isXMLAttack(strings.ReplaceAll(variant, `\"`, `"`)) {
-				return evidenceMatch(source.name, variant, max(0, strings.Index(variant, "<!"))), true
+			if offset, ok := xmlAttackOffset(variant); ok {
+				return evidenceMatch(source.name, variant, offset), true
+			}
+			if source.name == "decoded JSON body" {
+				unescaped := strings.ReplaceAll(variant, `\"`, `"`)
+				if offset, ok := xmlAttackOffset(unescaped); ok {
+					return evidenceMatch(source.name, unescaped, offset), true
+				}
 			}
 		}
 	}
@@ -104,12 +110,21 @@ func hasTargetMarker(value string) bool {
 	return false
 }
 
-// Recognize external XML features and large entity expansion
-func isXMLAttack(value string) bool {
-	return xmlExternalEntityRegex.MatchString(value) ||
-		xmlExternalDoctypeRegex.MatchString(value) ||
-		xmlIncludeRegex.MatchString(value) ||
-		hasDangerousEntityExpansion(value)
+// Recognize external XML features and large entity expansion with their match offset
+func xmlAttackOffset(value string) (int, bool) {
+	for _, pattern := range [...]*regexp.Regexp{
+		xmlExternalEntityRegex,
+		xmlExternalDoctypeRegex,
+		xmlIncludeRegex,
+	} {
+		if location := pattern.FindStringIndex(value); location != nil {
+			return location[0], true
+		}
+	}
+	if hasDangerousEntityExpansion(value) {
+		return max(0, strings.Index(value, "<!")), true
+	}
+	return 0, false
 }
 
 // Detect entity cycles and growth without resolving content
@@ -229,8 +244,10 @@ func hasCommandExecutionPattern(value string) bool {
 
 // Match local targets outside command and XML contexts
 func directLocalFileProbeOffset(value string, body bool) int {
-	if body && isXMLAttack(value) {
-		return -1
+	if body {
+		if _, isXML := xmlAttackOffset(value); isXML {
+			return -1
+		}
 	}
 	for offset := 0; offset < len(value); {
 		match := localFileRegex.FindStringIndex(value[offset:])

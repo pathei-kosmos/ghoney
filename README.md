@@ -12,7 +12,7 @@
 **A small HTTP honeypot for the noisy parts of the internet.**
 
 <p>
-  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27.3%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27.3 or newer"></a>
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27.5%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27.5 or newer"></a>
   <a href="https://www.docker.com/"><img src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white" alt="Docker ready"></a>
   <a href="https://github.com/pathei-kosmos/ghoney/actions/workflows/ci.yml"><img src="https://github.com/pathei-kosmos/ghoney/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-black.svg" alt="MIT License"></a>
@@ -37,7 +37,7 @@ Detections have `high` or `medium` confidence. Strong signals are logged at `war
 
 You need Git and a running Docker Engine. Replace the example admin password before starting the container.
 
-Local builds and tests require Go 1.27.3 or newer. The executable lives in `cmd/ghoney`, so a local build uses `go build ./cmd/ghoney`. Docker builds use the pinned Go 1.27.3 toolchain included by the builder image.
+Local builds and tests require Go 1.27.5 or newer. The executable lives in `cmd/ghoney`, so a local build uses `go build ./cmd/ghoney`. Docker builds use the pinned Go 1.27.5 toolchain included by the builder image.
 
 ```bash
 git clone https://github.com/pathei-kosmos/ghoney.git
@@ -68,6 +68,7 @@ The public and administrative listeners accept these environment variables:
 | `GHONEY_ADMIN_USER` | `ghoney` | Must not contain `:` or control characters |
 | `GHONEY_ADMIN_PASSWORD` | unset | Use at least 16 characters, with a 256-byte limit |
 | `GHONEY_ADMIN_PASSWORD_FILE` | unset | Reads the password from a file and cannot be combined with `GHONEY_ADMIN_PASSWORD` |
+| `GHONEY_TRUSTED_PROXIES` | unset | Comma-separated reverse proxy IPs or CIDRs whose `X-Forwarded-For` hops are trusted |
 
 Authentication protects `/dashboard`, its assets, `/api/dashboard-data`, and `/metrics`. `/health` stays public for probes. **Basic Auth controls access but does not encrypt traffic. Keep the admin port on host loopback or place every network connection behind HTTPS, an SSH tunnel, or another trusted encrypted transport.**
 
@@ -112,7 +113,7 @@ scrape_configs:
 
 For Docker or Kubernetes secrets, mount the same secret file into ghoney and set `GHONEY_ADMIN_PASSWORD_FILE` to its container path. The direct environment variable remains available for simple local runs.
 
-The event buffer and counters reset on restart. Use stdout logs with rotation and Prometheus for retention. Captured payloads can contain credentials, so restrict access. Behind a reverse proxy, the recorded IP is the proxy's socket address.
+The event buffer and counters reset on restart. Use stdout logs with rotation and Prometheus for retention. Captured payloads can contain credentials, so restrict access. Behind a reverse proxy, the recorded IP is the proxy's socket address unless `GHONEY_TRUSTED_PROXIES` lists the proxy IP or CIDR so `X-Forwarded-For` hops can be resolved.
 
 Slow stdout consumers cannot block requests. Pending logs may be lost if the two-second shutdown flush expires.
 

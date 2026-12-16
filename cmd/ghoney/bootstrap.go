@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ func envOrDefault(name, fallback string) string {
 // Read the admin secret from one source without loading unbounded files
 func loadAdminPassword() (string, error) {
 	password := os.Getenv(envAdminPassword)
-	passwordFile := os.Getenv(envAdminPasswordFile)
+	passwordFile := strings.TrimSpace(os.Getenv(envAdminPasswordFile))
 	if password != "" && passwordFile != "" {
 		return "", fmt.Errorf("%s and %s cannot be used together", envAdminPassword, envAdminPasswordFile)
 	}
@@ -48,12 +49,41 @@ func loadAdminPassword() (string, error) {
 	}
 
 	password = string(contents)
-	if strings.HasSuffix(password, "\r\n") {
-		password = strings.TrimSuffix(password, "\r\n")
-	} else if strings.HasSuffix(password, "\n") {
-		password = strings.TrimSuffix(password, "\n")
+	if before, ok := strings.CutSuffix(password, "\r\n"); ok {
+		password = before
+	} else if before, ok := strings.CutSuffix(password, "\n"); ok {
+		password = before
 	}
 	return password, nil
+}
+
+// Parse comma-separated IPs and CIDRs for trusted reverse proxies
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for part := range strings.SplitSeq(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return nil, fmt.Errorf("%s contains an empty entry", envTrustedProxies)
+		}
+		if strings.Contains(item, "/") {
+			prefix, err := netip.ParsePrefix(item)
+			if err != nil {
+				return nil, fmt.Errorf("%s contains invalid CIDR %q: %w", envTrustedProxies, item, err)
+			}
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(item)
+		if err != nil {
+			return nil, fmt.Errorf("%s contains invalid address %q: %w", envTrustedProxies, item, err)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
 }
 
 // Validate security settings before opening sockets
@@ -62,6 +92,11 @@ func loadConfig() (appConfig, error) {
 		publicAddr: envOrDefault(envPublicAddr, defaultPublicAddr),
 		adminAddr:  envOrDefault(envAdminAddr, defaultAdminAddr),
 	}
+	trustedProxies, err := parseTrustedProxies(os.Getenv(envTrustedProxies))
+	if err != nil {
+		return appConfig{}, err
+	}
+	configuration.trustedProxies = trustedProxies
 	username := envOrDefault(envAdminUser, defaultAdminUser)
 	for _, character := range username {
 		if character == ':' || unicode.IsControl(character) {
@@ -113,6 +148,8 @@ func defaultRuntimeDependencies() runtimeDependencies {
 		serve: func(server *http.Server, listener net.Listener) error {
 			return server.Serve(listener)
 		},
+		banner: os.Stderr,
+		output: os.Stdout,
 	}
 }
 
@@ -127,6 +164,22 @@ func run(ctx context.Context) error {
 
 // Clean up partial startup and collect both server errors
 func runWithDependencies(ctx context.Context, configuration appConfig, dependencies runtimeDependencies) error {
+	if dependencies.banner == nil {
+		dependencies.banner = os.Stderr
+	}
+	if dependencies.output == nil {
+		dependencies.output = os.Stdout
+	}
+	instance, err := newApp(dependencies.output, configuration.trustedProxies)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		flushContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		instance.shutdown(flushContext)
+	}()
+
 	publicListener, err := dependencies.listen("tcp", configuration.publicAddr)
 	if err != nil {
 		return fmt.Errorf("listen on public address %q: %w", configuration.publicAddr, err)
@@ -140,8 +193,8 @@ func runWithDependencies(ctx context.Context, configuration appConfig, dependenc
 	adminListener = newLimitedListener(adminListener, maxOpenAdminConnections)
 
 	servers := []*http.Server{
-		newHTTPServer(configuration.publicAddr, publicHandler()),
-		newHTTPServer(configuration.adminAddr, adminHandler(configuration.adminCredential)),
+		newHTTPServer(configuration.publicAddr, instance.publicHandler()),
+		newHTTPServer(configuration.adminAddr, instance.adminHandler(configuration.adminCredential)),
 	}
 	listeners := []net.Listener{publicListener, adminListener}
 	serverErrors := make(chan error, len(servers))
@@ -153,8 +206,8 @@ func runWithDependencies(ctx context.Context, configuration appConfig, dependenc
 		}()
 	}
 
-	structuredLogger.Printf("%slevel=info ts=%s msg=%q public_addr=%q admin_addr=%q",
-		asciiArtBanner,
+	_, _ = fmt.Fprint(dependencies.banner, asciiArtBanner)
+	instance.stdoutEvents.logger.Printf("level=info ts=%s msg=%q public_addr=%q admin_addr=%q",
 		time.Now().UTC().Format(time.RFC3339),
 		"ghoney listening",
 		configuration.publicAddr,
@@ -175,7 +228,6 @@ func runWithDependencies(ctx context.Context, configuration appConfig, dependenc
 	defer cancel()
 	shutdownErrors := make(chan error, len(servers))
 	for _, server := range servers {
-		server := server
 		go func() {
 			shutdownErrors <- server.Shutdown(shutdownCtx)
 		}()

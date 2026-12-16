@@ -319,7 +319,7 @@ textarea {
     align-content: start;
     gap: 3px 14px;
     padding: 6px 14px;
-    overflow: hidden;
+    overflow: auto;
 }
 
 #attack-types .rank-item {
@@ -444,6 +444,48 @@ textarea {
     outline: none;
 }
 
+.active-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--line);
+    background: #0b0d0f;
+}
+
+.active-filters[hidden] {
+    display: none;
+}
+
+.active-filter-chip {
+    max-width: 100%;
+    padding: 4px 8px;
+    overflow: hidden;
+    border: 1px solid color-mix(in srgb, var(--yellow) 55%, var(--line));
+    border-radius: 2px;
+    color: var(--text);
+    background: rgba(244, 196, 0, 0.08);
+    cursor: pointer;
+    font-size: 0.68rem;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.active-filter-chip::after {
+    margin-left: 6px;
+    color: var(--yellow);
+    content: "×";
+}
+
+.active-filter-chip:hover,
+.active-filter-chip:focus-visible {
+    border-color: var(--yellow);
+    background: rgba(244, 196, 0, 0.16);
+    outline: none;
+}
+
 /* Desktop activity stays dense while narrow screens use event cards */
 .table-wrapper {
     max-width: 100%;
@@ -553,8 +595,10 @@ textarea {
 
 .attack-type-badge {
     width: 100px;
+    overflow: hidden;
     color: var(--cyan);
     background: color-mix(in srgb, currentColor 11%, transparent);
+    white-space: nowrap;
 }
 
 .attack-tone-red { color: var(--red); }
@@ -1125,6 +1169,10 @@ textarea {
 
     .panel-heading {
         height: auto;
+    }
+
+    .active-filters {
+        padding: 8px 10px;
     }
 
     .activity-table,

@@ -3,6 +3,9 @@ package main
 import (
 	"net"
 	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
 )
 
 // loggingResponseWriter tracks the first response status
@@ -19,6 +22,53 @@ func remoteIP(remoteAddr string) string {
 		return remoteAddr
 	}
 	return host
+}
+
+// Report whether an address falls inside any trusted proxy prefix
+func ipInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, prefix := range prefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolve the client IP from X-Forwarded-For only when the peer is a trusted proxy
+func clientIP(r *http.Request, trustedProxies []netip.Prefix) string {
+	peer := remoteIP(r.RemoteAddr)
+	if len(trustedProxies) == 0 {
+		return peer
+	}
+	peerAddr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return peer
+	}
+	peerAddr = peerAddr.Unmap()
+	if !ipInPrefixes(peerAddr, trustedProxies) {
+		return peerAddr.String()
+	}
+
+	var hops []string
+	for _, headerValue := range r.Header.Values("X-Forwarded-For") {
+		for entry := range strings.SplitSeq(headerValue, ",") {
+			hops = append(hops, strings.TrimSpace(entry))
+		}
+	}
+
+	lastTrusted := peerAddr.String()
+	for _, hop := range slices.Backward(hops) {
+		addr, err := netip.ParseAddr(hop)
+		if err != nil {
+			return lastTrusted
+		}
+		addr = addr.Unmap()
+		if !ipInPrefixes(addr, trustedProxies) {
+			return addr.String()
+		}
+		lastTrusted = addr.String()
+	}
+	return lastTrusted
 }
 
 // Match the public lure routes

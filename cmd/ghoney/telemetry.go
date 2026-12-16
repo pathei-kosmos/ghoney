@@ -10,23 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
-	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
-
-// Serialize complete stdout records across concurrent requests
-var structuredLogger = log.New(os.Stdout, "", 0)
-
-// Keep log output clean and register metrics once
-func init() {
-	log.SetFlags(0)
-	metricsRegistry.MustRegister(httpRequestsTotal, honeypotAttacksTotal, honeypotDetectionsTotal, eventsDroppedTotal, stdoutEventsDroppedTotal)
-}
 
 // Repair UTF8 before applying the byte limit
 func truncateUTF8(value string, limit int) string {
@@ -64,10 +55,10 @@ func writeStructuredEvent(logger *log.Logger, level string, entry LogEntry) erro
 }
 
 // Log request fields and the matched payload
-func logRequestEvent(level string, r *http.Request, attackType, details, body string, eventConfidence confidence, match detectionMatch) {
-	recordEvent(level, LogEntry{
+func (a *app) logRequestEvent(level string, r *http.Request, attackType, details, body string, eventConfidence confidence, match detectionMatch) {
+	a.recordEvent(level, LogEntry{
 		Timestamp:   time.Now().UTC(),
-		IP:          remoteIP(r.RemoteAddr),
+		IP:          clientIP(r, a.trustedProxies),
 		UserAgent:   r.UserAgent(),
 		Path:        r.URL.Path,
 		Method:      r.Method,
@@ -82,7 +73,7 @@ func logRequestEvent(level string, r *http.Request, attackType, details, body st
 }
 
 // Bound fields before logging and buffering
-func recordEvent(level string, entry LogEntry) {
+func (a *app) recordEvent(level string, entry LogEntry) {
 	entry.IP = truncateUTF8(entry.IP, maxEventFieldSize)
 	entry.UserAgent = truncateUTF8(entry.UserAgent, maxEventFieldSize)
 	entry.Path = truncateUTF8(entry.Path, maxEventFieldSize)
@@ -94,43 +85,53 @@ func recordEvent(level string, entry LogEntry) {
 	entry.Source = truncateUTF8(entry.Source, maxEventFieldSize)
 	entry.Sample = truncateUTF8(entry.Sample, maxBodySnippetSize)
 
-	stdoutEvents.enqueue(level, entry)
+	a.stdoutEvents.enqueue(level, entry)
 
-	if entry.Confidence == "" && entry.AttackType != "HoneypotAccess" && entry.AttackType != "NotFound" && entry.AttackType != "Overload" {
+	if entry.Confidence == "" && !isAdmittedOperationalEvent(entry.AttackType) {
 		return
 	}
 
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if len(recentLogs) < logBufferSize {
-		recentLogs = append(recentLogs, entry)
+	a.logMutex.Lock()
+	defer a.logMutex.Unlock()
+	if len(a.recentLogs) < logBufferSize {
+		a.recentLogs = append(a.recentLogs, entry)
 		return
 	}
 	// Reserve capacity per confidence so one noisy class cannot erase the others
-	evictionIndex := dashboardEvictionIndex(entry.Confidence)
-	eventsDroppedTotal.WithLabelValues(confidenceMetricLabel(recentLogs[evictionIndex].Confidence)).Inc()
-	copy(recentLogs[evictionIndex:], recentLogs[evictionIndex+1:])
-	recentLogs[len(recentLogs)-1] = entry
+	evictionIndex := a.dashboardEvictionIndex(entry.Confidence)
+	a.eventsDroppedTotal.WithLabelValues(confidenceMetricLabel(a.recentLogs[evictionIndex].Confidence)).Inc()
+	copy(a.recentLogs[evictionIndex:], a.recentLogs[evictionIndex+1:])
+	a.recentLogs[len(a.recentLogs)-1] = entry
+}
+
+// Admit weak operational events into the dashboard buffer
+func isAdmittedOperationalEvent(attackType string) bool {
+	switch attackType {
+	case "HoneypotAccess", "NotFound", "Overload", "InspectionTimeout", "MalformedBody":
+		return true
+	default:
+		return false
+	}
 }
 
 // Choose the oldest event from the new class or a class above its reservation
-func dashboardEvictionIndex(incoming confidence) int {
+func (a *app) dashboardEvictionIndex(incoming confidence) int {
 	counts := map[confidence]int{
 		confidenceHigh:   0,
 		confidenceMedium: 0,
 		"":               0,
 	}
-	for _, entry := range recentLogs {
+	for _, entry := range a.recentLogs {
 		counts[entry.Confidence]++
 	}
 	if counts[incoming] >= dashboardConfidenceReserve(incoming) {
-		for index, entry := range recentLogs {
+		for index, entry := range a.recentLogs {
 			if entry.Confidence == incoming {
 				return index
 			}
 		}
 	}
-	for index, entry := range recentLogs {
+	for index, entry := range a.recentLogs {
 		if counts[entry.Confidence] > dashboardConfidenceReserve(entry.Confidence) {
 			return index
 		}
@@ -214,16 +215,11 @@ func concurrencyLimitMiddleware(limit int, next http.Handler, rejected http.Hand
 }
 
 // Log overload without reading the body
-func handlePublicOverload(w http.ResponseWriter, r *http.Request) {
+func (a *app) handlePublicOverload(w http.ResponseWriter, r *http.Request) {
 	// Close the connection so net/http does not drain the unread body
 	w.Header().Set("Connection", "close")
 	var sample strings.Builder
-	names := make([]string, 0, len(r.Header))
-	for name := range r.Header {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(r.Header)) {
 		for _, value := range r.Header[name] {
 			if sample.Len() >= maxBodySnippetSize {
 				break
@@ -234,16 +230,16 @@ func handlePublicOverload(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	logRequestEvent("info", r, "Overload", "Public request concurrency limit reached", "", "", detectionMatch{source: "request headers", sample: sample.String()})
+	a.logRequestEvent("info", r, "Overload", "Public request concurrency limit reached", "", "", detectionMatch{source: "request headers", sample: sample.String()})
 	http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 }
 
 // Record requests with fixed route and method labels
-func metricsMiddleware(next http.Handler) http.Handler {
+func (a *app) metricsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writer := &loggingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(writer, r)
-		httpRequestsTotal.WithLabelValues(
+		a.httpRequestsTotal.WithLabelValues(
 			metricRoute(r.URL.Path),
 			metricMethod(r.Method),
 			fmt.Sprintf("%d", writer.statusCode),
@@ -252,7 +248,7 @@ func metricsMiddleware(next http.Handler) http.Handler {
 }
 
 // Inspect the public request before routing
-func requestInspectionMiddleware(next http.Handler) http.Handler {
+func (a *app) requestInspectionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := readBoundedBody(w, r)
 		if err != nil {
@@ -260,48 +256,67 @@ func requestInspectionMiddleware(next http.Handler) http.Handler {
 			eventConfidence := confidenceHigh
 			attackType := "MalformedBody"
 			details := "Failed to read request body"
-			var maxBytesError *http.MaxBytesError
-			if errors.As(err, &maxBytesError) {
-				status = http.StatusRequestEntityTooLarge
-				attackType = "LargeBody"
-				details = fmt.Sprintf("Body size exceeds %d bytes", maxRequestBodySize)
-			}
-			var timeoutError net.Error
-			if errors.Is(err, errUnsupportedContentEncoding) {
-				status, attackType, details = http.StatusUnsupportedMediaType, "UnsupportedEncoding", "Unsupported request content encoding"
-			} else if errors.As(err, &timeoutError) && timeoutError.Timeout() || r.Context().Err() != nil {
-				status, attackType, details = http.StatusRequestTimeout, "InspectionTimeout", "Request inspection deadline exceeded"
-			}
 			match := detectionMatch{}
-			if errors.Is(err, errUnsupportedContentEncoding) {
-				w.Header().Set("Connection", "close")
+			var timeoutError net.Error
+			switch {
+			case errors.Is(err, errUnsupportedContentEncoding):
+				status = http.StatusUnsupportedMediaType
+				attackType = "UnsupportedEncoding"
+				details = "Unsupported request content encoding"
 				eventConfidence = confidenceMedium
+				w.Header().Set("Connection", "close")
 				match = detectionMatch{source: "Content-Encoding header", sample: strings.Join(r.Header.Values("Content-Encoding"), ", ")}
+			default:
+				if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+					status = http.StatusRequestEntityTooLarge
+					attackType = "LargeBody"
+					details = fmt.Sprintf("Body size exceeds %d bytes", maxRequestBodySize)
+				} else if (errors.As(err, &timeoutError) && timeoutError.Timeout()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+					status = http.StatusRequestTimeout
+					attackType = "InspectionTimeout"
+					details = "Request inspection deadline exceeded"
+					eventConfidence = ""
+				} else if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+					status = http.StatusBadRequest
+					attackType = "MalformedBody"
+					details = "Client disconnected before request body completed"
+					eventConfidence = ""
+				}
 			}
 			// Inspect available fields without reading the rejected body again
-			inspectRequestFields(r, "")
-			logRequestEvent(detectionLogLevel(eventConfidence), r, attackType, details, "", eventConfidence, match)
+			a.inspectRequestFields(r, "")
+			a.recordDetectionMetrics(attackType, metricRoute(r.URL.Path), eventConfidence)
+			a.logRequestEvent(detectionLogLevel(eventConfidence), r, attackType, details, "", eventConfidence, match)
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
 
-		if inspectRequestFields(r, string(body)) == 0 && r.Context().Err() == nil && isHoneypotPath(r.URL.Path) {
-			logRequestEvent("info", r, "HoneypotAccess", "Accessed honeypot endpoint", string(body), "", detectionMatch{})
+		detected := a.inspectRequestFields(r, string(body))
+		if detected == 0 && r.Context().Err() == nil && isHoneypotPath(r.URL.Path) {
+			a.logRequestEvent("info", r, "HoneypotAccess", "Accessed honeypot endpoint", string(body), "", detectionMatch{})
 		}
 
-		if r.Context().Err() != nil {
-			logRequestEvent("info", r, "InspectionTimeout", "Request inspection deadline exceeded", string(body), "", detectionMatch{})
-			http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
+		if err := r.Context().Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				a.logRequestEvent("info", r, "InspectionTimeout", "Request inspection deadline exceeded", string(body), "", detectionMatch{})
+				http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
+				return
+			}
+			a.logRequestEvent("info", r, "MalformedBody", "Client disconnected before request inspection completed", string(body), "", detectionMatch{})
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 			return
 		}
-		// Keep the decoded body for 404 logs
-		r = r.WithContext(context.WithValue(r.Context(), inspectedBodyKey{}, string(body)))
+		// Keep the decoded body and detection state for 404 logs
+		r = r.WithContext(context.WithValue(r.Context(), inspectedRequestKey{}, inspectedRequest{
+			body:     string(body),
+			detected: detected > 0,
+		}))
 		next.ServeHTTP(w, r)
 	})
 }
 
 // Inspect available request fields under the existing request deadline
-func inspectRequestFields(r *http.Request, body string) int {
+func (a *app) inspectRequestFields(r *http.Request, body string) int {
 	detections := detectAttacksContext(r.Context(), detectionInput{
 		Path:     r.URL.Path,
 		RawQuery: r.URL.RawQuery,
@@ -311,15 +326,29 @@ func inspectRequestFields(r *http.Request, body string) int {
 	})
 	route := metricRoute(r.URL.Path)
 	for _, detection := range detections {
-		honeypotAttacksTotal.WithLabelValues(detection.AttackType, route).Inc()
-		honeypotDetectionsTotal.WithLabelValues(detection.AttackType, route, string(detection.Confidence)).Inc()
-		logRequestEvent(detectionLogLevel(detection.Confidence), r, detection.AttackType, detection.Details, body, detection.Confidence, detectionMatch{source: detection.Source, sample: detection.Sample})
+		a.recordDetectionMetrics(detection.AttackType, route, detection.Confidence)
+		a.logRequestEvent(detectionLogLevel(detection.Confidence), r, detection.AttackType, detection.Details, body, detection.Confidence, detectionMatch{source: detection.Source, sample: detection.Sample})
 	}
 	return len(detections)
 }
 
-// inspectedBodyKey keeps the decoded body private to the request
-type inspectedBodyKey struct{}
+// Increment both detection counters when an event carries a confidence level
+func (a *app) recordDetectionMetrics(attackType, route string, eventConfidence confidence) {
+	if eventConfidence == "" {
+		return
+	}
+	a.honeypotAttacksTotal.WithLabelValues(attackType, route).Inc()
+	a.honeypotDetectionsTotal.WithLabelValues(attackType, route, string(eventConfidence)).Inc()
+}
+
+// inspectedRequest preserves the decoded body and whether an attack already matched
+type inspectedRequest struct {
+	body     string
+	detected bool
+}
+
+// inspectedRequestKey keeps inspection metadata private to the request
+type inspectedRequestKey struct{}
 
 // Reserve warn for high confidence detections
 func detectionLogLevel(value confidence) string {
@@ -336,7 +365,7 @@ var errUnsupportedContentEncoding = errors.New("unsupported content encoding")
 func requestContentEncodings(header http.Header) ([]string, error) {
 	encodings := make([]string, 0)
 	for _, line := range header.Values("Content-Encoding") {
-		for _, value := range strings.Split(line, ",") {
+		for value := range strings.SplitSeq(line, ",") {
 			value = strings.ToLower(strings.TrimSpace(value))
 			switch value {
 			case "identity", "gzip", "x-gzip", "deflate":
@@ -375,8 +404,8 @@ func readBoundedBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	work := 0
 	layers := 0
 	gzipDeclared := false
-	for index := len(encodings) - 1; index >= 0; index-- {
-		switch encodings[index] {
+	for _, encoding := range slices.Backward(encodings) {
+		switch encoding {
 		case "identity":
 			continue
 		case "gzip", "x-gzip":

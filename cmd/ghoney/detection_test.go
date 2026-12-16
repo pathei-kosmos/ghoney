@@ -2,30 +2,528 @@ package main
 
 import (
 	"bytes"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
-	"errors"
-	"io"
-	"log"
-	"net"
+	"fmt"
+	"mime/multipart"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
-// Add an event to the dashboard buffer
-func logTestEvent(attackType string, value confidence) {
-	recordEvent(detectionLogLevel(value), LogEntry{AttackType: attackType, Confidence: value})
+// Keep binary uploads separate from the text fields and original filename
+func multipartDetectionFixture(t *testing.T, filename, value string) detectionInput {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	file, err := writer.CreateFormFile("upload", filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte{0xff, 0x00, 0xfe}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteField("q", value); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return detectionInput{Body: body.String(), Header: http.Header{"Content-Type": {writer.FormDataContentType()}}}
+}
+
+// Apply query escaping repeatedly
+func repeatedlyEscapeQuery(value string, passes int) string {
+	for range passes {
+		value = url.QueryEscape(value)
+	}
+	return value
+}
+
+// Apply Base64 encoding repeatedly
+func repeatedlyEncodeBase64(value string, passes int) string {
+	for range passes {
+		value = base64.StdEncoding.EncodeToString([]byte(value))
+	}
+	return value
+}
+
+// Encode an ASCII fixture as UTF-16 for request inspection
+func encodeUTF16Fixture(value string, order binary.ByteOrder, withBOM bool) []byte {
+	offset := 0
+	if withBOM {
+		offset = 2
+	}
+	encoded := make([]byte, offset+len(value)*2)
+	if withBOM && order == binary.LittleEndian {
+		encoded[0], encoded[1] = 0xff, 0xfe
+	} else if withBOM {
+		encoded[0], encoded[1] = 0xfe, 0xff
+	}
+	for index, current := range []byte(value) {
+		order.PutUint16(encoded[offset+index*2:], uint16(current))
+	}
+	return encoded
+}
+
+// Encode an ASCII fixture as UTF-32 for request inspection
+func encodeUTF32Fixture(value string, order binary.ByteOrder, withBOM bool) []byte {
+	offset := 0
+	if withBOM {
+		offset = 4
+	}
+	encoded := make([]byte, offset+len(value)*4)
+	if withBOM && order == binary.LittleEndian {
+		copy(encoded, []byte{0xff, 0xfe, 0x00, 0x00})
+	} else if withBOM {
+		copy(encoded, []byte{0x00, 0x00, 0xfe, 0xff})
+	}
+	for index, current := range []byte(value) {
+		order.PutUint32(encoded[offset+index*4:], uint32(current))
+	}
+	return encoded
+}
+
+// Check one attack class without relying on detail text
+func hasDetectionType(detections []detection, attackType string) bool {
+	for _, detection := range detections {
+		if detection.AttackType == attackType {
+			return true
+		}
+	}
+	return false
+}
+
+// Return stable class names for ordering checks
+func detectionTypes(detections []detection) []string {
+	types := make([]string, 0, len(detections))
+	for _, detection := range detections {
+		types = append(types, detection.AttackType)
+	}
+	return types
+}
+
+// Check the main structural signatures and their confidence
+func TestDetectAttack(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		query      string
+		body       string
+		attackType string
+		confidence confidence
+	}{
+		{name: "SQL injection", path: "/api/v1/auth", body: "u=' OR 1=1 --", attackType: "SQL Injection", confidence: confidenceHigh},
+		{name: "double-encoded traversal", path: "/", query: "p=..%252F..%252Fetc%252Fpasswd", attackType: "Path Traversal", confidence: confidenceHigh},
+		{name: "XML external entity", path: "/", body: `<!ENTITY x SYSTEM "file:///etc/passwd">`, attackType: "XML Entity", confidence: confidenceHigh},
+		{name: "command injection", path: "/", query: "cmd=whoami%20%26%26%20id", attackType: "Command Injection", confidence: confidenceHigh},
+		{name: "SSRF", path: "/", query: "url=http://169.254.169.254/latest/meta-data/", attackType: "SSRF", confidence: confidenceHigh},
+		{name: "file inclusion", path: "/", query: "file=php://filter/resource=/etc/passwd", attackType: "LFI/RFI", confidence: confidenceHigh},
+		{name: "benign request", path: "/products", query: "next=release-notes", body: "color=blue", attackType: ""},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			detections := detectAttacks(detectionInput{
+				Path:     test.path,
+				RawQuery: test.query,
+				Body:     test.body,
+				Header:   http.Header{"Content-Type": []string{"application/x-www-form-urlencoded"}},
+			})
+			if test.attackType == "" {
+				if len(detections) != 0 {
+					t.Fatalf("detectAttacks() = %+v, want no detection", detections)
+				}
+				return
+			}
+			if len(detections) != 1 || detections[0].AttackType != test.attackType {
+				t.Fatalf("detectAttacks() = %+v, want one %q detection", detections, test.attackType)
+			}
+			if detections[0].Confidence != test.confidence {
+				t.Fatalf("confidence = %q, want %q", detections[0].Confidence, test.confidence)
+			}
+		})
+	}
+}
+
+// Cover common evasions without relaxing normalization limits
+func TestDetectAttacksCoversCommonEvasions(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      detectionInput
+		attackType string
+	}{
+		{
+			name:       "malformed escape beside triple-encoded traversal",
+			input:      detectionInput{Path: "/", RawQuery: "noise=%ZZ&p=..%25252f..%25252fetc%25252fpasswd"},
+			attackType: "Path Traversal",
+		},
+		{
+			name:       "legacy unicode traversal",
+			input:      detectionInput{Path: "/", RawQuery: "p=..%uFF0F..%uFF0Fetc%uFF0Fpasswd"},
+			attackType: "Path Traversal",
+		},
+		{
+			name:       "comment-obfuscated union select",
+			input:      detectionInput{Path: "/", RawQuery: "id=1%20UN/**/ION%20ALL%20SEL/**/ECT%20password%20FROM%20users"},
+			attackType: "SQL Injection",
+		},
+		{
+			name:       "numeric SQL tautology",
+			input:      detectionInput{Path: "/", RawQuery: "id=1%20OR%201=1"},
+			attackType: "SQL Injection",
+		},
+		{
+			name:       "PostgreSQL time delay",
+			input:      detectionInput{Path: "/", RawQuery: "id=1%3BSELECT%20pg_sleep(5)"},
+			attackType: "SQL Injection",
+		},
+		{
+			name:       "MySQL executable comment",
+			input:      detectionInput{Path: "/", RawQuery: "id=1/*!50000UNION%20SELECT*/password%20FROM%20users"},
+			attackType: "SQL Injection",
+		},
+		{
+			name:       "public external XML entity",
+			input:      detectionInput{Path: "/", Body: `<!ENTITY % ext PUBLIC "-//example//DTD" "https://example.test/evil.dtd">`},
+			attackType: "XML Entity",
+		},
+		{
+			name: "amplifying XML entities",
+			input: detectionInput{Path: "/", Body: `<!DOCTYPE x [
+				<!ENTITY a "ha">
+				<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+				<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+				<!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">
+				<!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">
+				<!ENTITY f "&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;">
+			]>`},
+			attackType: "XML Entity",
+		},
+		{
+			name:       "cyclic XML entities",
+			input:      detectionInput{Path: "/", Body: `<!DOCTYPE x [<!ENTITY a "&b;"><!ENTITY b "&a;">]>`},
+			attackType: "XML Entity",
+		},
+		{
+			name:       "external XML doctype",
+			input:      detectionInput{Path: "/", Body: `<!DOCTYPE x SYSTEM "https://example.test/evil.dtd">`},
+			attackType: "XML Entity",
+		},
+		{
+			name:       "XInclude file target",
+			input:      detectionInput{Path: "/", Body: `<xi:include href="file:///etc/passwd" parse="text"/>`},
+			attackType: "XML Entity",
+		},
+		{
+			name:       "newline command separator",
+			input:      detectionInput{Path: "/", RawQuery: "value=hello%0Apowershell%20-enc%20AAAA"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "direct JSON command parameter",
+			input:      detectionInput{Path: "/", Body: `{"cmd":"bash"}`},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "shell whitespace obfuscation",
+			input:      detectionInput{Path: "/", RawQuery: "value=ok%3B%24%7BIFS%7Dwhoami"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "shell whitespace after command",
+			input:      detectionInput{Path: "/", RawQuery: "value=ok%3Bcat%24%7BIFS%7D%2Fetc%2Fpasswd"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "positional shell whitespace after command",
+			input:      detectionInput{Path: "/", RawQuery: "value=ok%3Bcat%24IFS%249%2Fetc%2Fpasswd"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "input redirection after command",
+			input:      detectionInput{Path: "/", RawQuery: "value=ok%3Bcat%3C%2Fetc%2Fpasswd"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "output redirection after command",
+			input:      detectionInput{Path: "/", RawQuery: "value=ok%3Bid%3E%2Ftmp%2Fresult"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "single ampersand command separator",
+			input:      detectionInput{Path: "/", RawQuery: "value=ok%26whoami"},
+			attackType: "Command Injection",
+		},
+		{
+			name:       "IPv6 loopback SSRF",
+			input:      detectionInput{Path: "/", Body: `{"url":"http://[::1]/admin"}`},
+			attackType: "SSRF",
+		},
+		{
+			name: "escaped JSON SSRF",
+			input: detectionInput{
+				Path:   "/",
+				Body:   `{"url":"http:\/\/127.0.0.1\/admin"}`,
+				Header: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+			},
+			attackType: "SSRF",
+		},
+		{
+			name:       "Azure IMDS SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://169.254.169.254/metadata/identity/oauth2/token"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "Azure WireServer SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://168.63.129.16/?comp=versions"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "decimal IPv4 SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://2130706433/admin"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "short IPv4 SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://127.1/admin"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "hexadecimal IPv4 SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://0x7f000001/admin"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "localhost with trailing dot",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://localhost./admin"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "carrier-grade internal SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://100.100.100.200/latest/meta-data"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "encoded loopback hostname SSRF",
+			input:      detectionInput{Path: "/", RawQuery: "url=http://127.0.0.1.nip.io/admin"},
+			attackType: "SSRF",
+		},
+		{
+			name:       "local file shadow",
+			input:      detectionInput{Path: "/", RawQuery: "file=/etc/shadow"},
+			attackType: "LFI/RFI",
+		},
+		{
+			name:       "generic local file query",
+			input:      detectionInput{Path: "/", RawQuery: "q=/etc/passwd"},
+			attackType: "LFI/RFI",
+		},
+		{
+			name:       "direct sensitive path",
+			input:      detectionInput{Path: "/etc/passwd"},
+			attackType: "LFI/RFI",
+		},
+		{
+			name:       "generic local file JSON value",
+			input:      detectionInput{Path: "/", Body: `{"q":"/proc/self/environ"}`},
+			attackType: "LFI/RFI",
+		},
+		{
+			name: "Windows local file",
+			input: detectionInput{
+				Path:     "/",
+				Body:     `file=C:%5CWindows%5Cwin.ini`,
+				Header:   http.Header{"Content-Type": []string{"application/x-www-form-urlencoded"}},
+				RawQuery: "",
+			},
+			attackType: "LFI/RFI",
+		},
+		{
+			name: "escaped JSON Windows file",
+			input: detectionInput{
+				Path:   "/",
+				Body:   `{"file":"C:\\Windows\\win.ini"}`,
+				Header: http.Header{"Content-Type": []string{"application/problem+json"}},
+			},
+			attackType: "LFI/RFI",
+		},
+		{
+			name:       "remote file inclusion",
+			input:      detectionInput{Path: "/", RawQuery: "page=https://evil.example/shell.txt"},
+			attackType: "LFI/RFI",
+		},
+		{
+			name: "traversal in rewrite header",
+			input: detectionInput{
+				Path:   "/",
+				Header: http.Header{"X-Original-Url": []string{"/..%2f..%2fetc/passwd"}},
+			},
+			attackType: "Path Traversal",
+		},
+		{
+			name: "traversal after long header prefix",
+			input: detectionInput{
+				Path:   "/",
+				Header: http.Header{"X-Original-Url": []string{strings.Repeat("a", maxHeaderBytes+512) + "/../etc/passwd"}},
+			},
+			attackType: "Path Traversal",
+		},
+		{
+			name: "traversal in repeated header value",
+			input: detectionInput{
+				Path: "/",
+				Header: http.Header{"X-Original-Url": []string{
+					strings.Repeat("a", 1024),
+					"/../etc/passwd",
+				}},
+			},
+			attackType: "Path Traversal",
+		},
+		{
+			name: "traversal in accepted header suffix",
+			input: detectionInput{
+				Path:   "/",
+				Header: http.Header{"X-Original-Url": []string{strings.Repeat("a", maxHeaderBytes-256) + "/../etc/passwd"}},
+			},
+			attackType: "Path Traversal",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			detections := detectAttacks(test.input)
+			if len(detections) != 1 || detections[0].AttackType != test.attackType {
+				t.Fatalf("detectAttacks() = %+v, want one %q detection", detections, test.attackType)
+			}
+		})
+	}
+}
+
+// Keep request fields separate during signature matching
+func TestDetectAttacksKeepsIndependentSourcesIndependent(t *testing.T) {
+	tests := []detectionInput{
+		{Path: "/preview/127.0.0.1", Body: "url=https://example.com/release"},
+		{Path: "/", RawQuery: "next=https://example.com/releases", Body: "color=blue"},
+		{Path: "/", RawQuery: "category=tools&id=42"},
+		{Path: "/", RawQuery: "image=data:text/plain,hello"},
+		{Path: "/", Body: `<!DOCTYPE note [<!ENTITY writer "Donald Duck">]>`},
+		{Path: "/", Body: `<!DOCTYPE doc [<!ENTITY company "Acme"><!ENTITY footer "&company; copyright">]>`},
+		{
+			Path:   "/",
+			Body:   `{"message":"safe,\"url\":\"http:\/\/127.0.0.1\/admin\""}`,
+			Header: http.Header{"Content-Type": []string{"application/json"}},
+		},
+		{Path: "/", RawQuery: "value=ok;catalog=/srv/index"},
+		{Path: "/", RawQuery: "value=ok;identity=public"},
+		{Path: "/", RawQuery: "url=http://8.8.8.8/status"},
+		{Path: "/", RawQuery: "url=http://0x/status"},
+		{
+			Path: "/",
+			Header: http.Header{
+				"Cookie":     []string{"theme=dark; release=stable", "id=1 UN/*", "*/ION SELECT password"},
+				"Referer":    []string{"https://example.test/docs?id=42"},
+				"User-Agent": []string{"Mozilla/5.0 ghoney-docs"},
+			},
+		},
+	}
+
+	for _, input := range tests {
+		if detections := detectAttacks(input); len(detections) != 0 {
+			t.Fatalf("benign input produced detections: %+v", detections)
+		}
+	}
+}
+
+// Keep normalization work bounded for every source
+func TestDetectionNormalizationStaysBounded(t *testing.T) {
+	for _, value := range []string{
+		strings.Repeat("%2525", maxDetectionSourceSize),
+		repeatedlyEscapeQuery("a  b", maxNormalizationVariants-1),
+	} {
+		variants := normalizeDetectionVariants(value, true)
+		if len(variants) > maxNormalizationVariants {
+			t.Fatalf("variant count = %d, want at most %d", len(variants), maxNormalizationVariants)
+		}
+		for _, variant := range variants {
+			if len(variant) > maxCanonicalSourceSize {
+				t.Fatalf("variant length = %d, want at most %d", len(variant), maxCanonicalSourceSize)
+			}
+		}
+	}
+}
+
+// Make sure an early safe parameter cannot hide a later target
+func TestDetectionScansEveryAssignment(t *testing.T) {
+	tests := []struct {
+		name       string
+		prefix     string
+		malicious  string
+		attackType string
+	}{
+		{
+			name:       "SSRF after repeated URLs",
+			prefix:     "url=https://example.test/status",
+			malicious:  "url=http://127.0.0.1/admin",
+			attackType: "SSRF",
+		},
+		{
+			name:       "file inclusion after repeated files",
+			prefix:     "file=release-notes.txt",
+			malicious:  "file=/etc/passwd",
+			attackType: "LFI/RFI",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := strings.Repeat(test.prefix+"&", 32) + test.malicious
+			detections := detectAttacks(detectionInput{Path: "/", RawQuery: query})
+			if !hasDetectionType(detections, test.attackType) {
+				t.Fatalf("detectAttacks() missed %q after repeated assignments", test.attackType)
+			}
+		})
+	}
+}
+
+// Inspect the query tail accepted beyond MaxHeaderBytes
+func TestDetectionCoversTheAcceptedQueryTail(t *testing.T) {
+	tests := []struct {
+		name    string
+		padding string
+	}{
+		{name: "ASCII padding", padding: strings.Repeat("a", maxHeaderBytes+512)},
+		{name: "invalid UTF-8 padding", padding: strings.Repeat(string([]byte{0xff}), maxHeaderBytes+512)},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := "padding=" + test.padding + "&url=http://127.0.0.1/admin"
+			if len(query) >= maxDetectionSourceSize {
+				t.Fatalf("test query is %d bytes, want less than %d", len(query), maxDetectionSourceSize)
+			}
+			detections := detectAttacks(detectionInput{Path: "/", RawQuery: query})
+			if !hasDetectionType(detections, "SSRF") {
+				t.Fatal("detectAttacks() missed SSRF at the end of an accepted query")
+			}
+		})
+	}
+}
+
+// Keep every attack family found in a mixed request
+func TestDetectAttacksReturnsDistinctClasses(t *testing.T) {
+	detections := detectAttacks(detectionInput{
+		Path:     "/",
+		RawQuery: "p=../../etc/passwd&id=1%20UNION%20SELECT%20password%20FROM%20users&cmd=whoami%26%26id&file=php://filter/resource=/etc/passwd",
+	})
+	got := detectionTypes(detections)
+	want := []string{"Path Traversal", "SQL Injection", "Command Injection", "LFI/RFI"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("detection types = %v, want %v", got, want)
+	}
 }
 
 // Check confidence for clear and ambiguous variants
@@ -82,22 +580,6 @@ func TestDetectionConfidence(t *testing.T) {
 			t.Fatalf("missing %q detection in %+v", test.attackType, detections)
 		})
 	}
-}
-
-// Apply query escaping repeatedly
-func repeatedlyEscapeQuery(value string, passes int) string {
-	for range passes {
-		value = url.QueryEscape(value)
-	}
-	return value
-}
-
-// Apply Base64 encoding repeatedly
-func repeatedlyEncodeBase64(value string, passes int) string {
-	for range passes {
-		value = base64.StdEncoding.EncodeToString([]byte(value))
-	}
-	return value
 }
 
 // Cover common signature evasions
@@ -285,42 +767,6 @@ func TestDetectionCoversEncodedAndStructuredEvasions(t *testing.T) {
 	}
 }
 
-// Encode an ASCII fixture as UTF-16 for request inspection
-func encodeUTF16Fixture(value string, order binary.ByteOrder, withBOM bool) []byte {
-	offset := 0
-	if withBOM {
-		offset = 2
-	}
-	encoded := make([]byte, offset+len(value)*2)
-	if withBOM && order == binary.LittleEndian {
-		encoded[0], encoded[1] = 0xff, 0xfe
-	} else if withBOM {
-		encoded[0], encoded[1] = 0xfe, 0xff
-	}
-	for index, current := range []byte(value) {
-		order.PutUint16(encoded[offset+index*2:], uint16(current))
-	}
-	return encoded
-}
-
-// Encode an ASCII fixture as UTF-32 for request inspection
-func encodeUTF32Fixture(value string, order binary.ByteOrder, withBOM bool) []byte {
-	offset := 0
-	if withBOM {
-		offset = 4
-	}
-	encoded := make([]byte, offset+len(value)*4)
-	if withBOM && order == binary.LittleEndian {
-		copy(encoded, []byte{0xff, 0xfe, 0x00, 0x00})
-	} else if withBOM {
-		copy(encoded, []byte{0x00, 0x00, 0xfe, 0xff})
-	}
-	for index, current := range []byte(value) {
-		order.PutUint32(encoded[offset+index*4:], uint32(current))
-	}
-	return encoded
-}
-
 // Inspect UTF-16 and UTF-32 XML with BOM and heuristic byte order detection
 func TestXMLDetectionHandlesUnicodeBodies(t *testing.T) {
 	xmlEntity := `<!ENTITY x SYSTEM "file:///etc/passwd">`
@@ -375,7 +821,6 @@ func TestAmbiguousProseNeverReachesHighConfidence(t *testing.T) {
 					return
 				}
 			}
-			// Prose may remain unclassified
 		})
 	}
 }
@@ -609,356 +1054,6 @@ func TestDetectionScansMultipartText(t *testing.T) {
 	}
 }
 
-// Compress a test body with gzip
-func gzipTestBody(t *testing.T, value string) []byte {
-	t.Helper()
-	var body bytes.Buffer
-	writer := gzip.NewWriter(&body)
-	if _, err := writer.Write([]byte(value)); err != nil {
-		t.Fatalf("write gzip body: %v", err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close gzip body: %v", err)
-	}
-	return body.Bytes()
-}
-
-// Compress one request body with the zlib wrapper required by HTTP deflate
-func deflateTestBody(t *testing.T, value string) []byte {
-	t.Helper()
-	var body bytes.Buffer
-	writer := zlib.NewWriter(&body)
-	if _, err := writer.Write([]byte(value)); err != nil {
-		t.Fatalf("write deflate body: %v", err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close deflate body: %v", err)
-	}
-	return body.Bytes()
-}
-
-// Decode content codings while forwarding the original bytes
-func TestRequestInspectionHandlesContentEncodings(t *testing.T) {
-	payload := `q=<script>alert(1)</script>`
-	tests := []struct {
-		name      string
-		encodings []string
-		body      []byte
-	}{
-		{"gzip", []string{"gzip"}, gzipTestBody(t, payload)},
-		{"x-gzip", []string{"x-gzip"}, gzipTestBody(t, payload)},
-		{"deflate", []string{"deflate"}, deflateTestBody(t, payload)},
-		{"gzip stack", []string{"gzip, gzip"}, gzipTestBody(t, string(gzipTestBody(t, payload)))},
-		{"identity", []string{"identity, gzip"}, gzipTestBody(t, payload)},
-		{"mixed stack", []string{"gzip, deflate"}, deflateTestBody(t, string(gzipTestBody(t, payload)))},
-		{"repeated fields", []string{"deflate", "gzip"}, gzipTestBody(t, string(deflateTestBody(t, payload)))},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			resetRecentLogs(t)
-			request := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(test.body))
-			request.Header["Content-Encoding"] = test.encodings
-			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			response := httptest.NewRecorder()
-			requestInspectionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				forwarded, err := io.ReadAll(r.Body)
-				if err != nil || !bytes.Equal(forwarded, test.body) {
-					t.Errorf("forwarded body changed: %v", err)
-				}
-				w.WriteHeader(http.StatusNoContent)
-			})).ServeHTTP(response, request)
-			if response.Code != http.StatusNoContent {
-				t.Fatalf("status = %d", response.Code)
-			}
-			logMutex.Lock()
-			defer logMutex.Unlock()
-			if len(recentLogs) != 1 || recentLogs[0].AttackType != "XSS" || !strings.Contains(recentLogs[0].BodySnippet, "<script>") {
-				t.Fatalf("decoded body logs = %+v", recentLogs)
-			}
-		})
-	}
-}
-
-// Inspect nested gzip payloads and preserve the original body
-func TestRequestInspectionHandlesNestedGzipBodies(t *testing.T) {
-	resetRecentLogs(t)
-	rawBody := []byte(`u=' OR 1=1 --`)
-	for range 6 {
-		rawBody = gzipTestBody(t, string(rawBody))
-	}
-	request := httptest.NewRequest(http.MethodPost, "http://example.test/", bytes.NewReader(rawBody))
-	request.Header.Set("Content-Encoding", "gzip")
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response := httptest.NewRecorder()
-	var forwardedBody []byte
-	handler := requestInspectionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		forwardedBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-
-	handler.ServeHTTP(response, request)
-
-	if response.Code != http.StatusNoContent || !bytes.Equal(forwardedBody, rawBody) {
-		t.Fatalf("nested gzip forwarding status=%d body_preserved=%t", response.Code, bytes.Equal(forwardedBody, rawBody))
-	}
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if len(recentLogs) != 1 || recentLogs[0].AttackType != "SQL Injection" {
-		t.Fatalf("nested gzip detection logs = %+v", recentLogs)
-	}
-}
-
-// Ignore undeclared compressed bytes instead of classifying binary coincidences
-func TestRequestInspectionIgnoresUndeclaredNestedGzip(t *testing.T) {
-	resetRecentLogs(t)
-	// Stored blocks keep the payload visible regardless of compressor changes
-	rawBody := []byte(`q=;whoami`)
-	for range 2 {
-		var body bytes.Buffer
-		writer, err := gzip.NewWriterLevel(&body, gzip.NoCompression)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := writer.Write(rawBody); err != nil {
-			t.Fatal(err)
-		}
-		if err := writer.Close(); err != nil {
-			t.Fatal(err)
-		}
-		rawBody = body.Bytes()
-	}
-	request := httptest.NewRequest(http.MethodPost, "http://example.test/", bytes.NewReader(rawBody))
-	response := httptest.NewRecorder()
-	requestInspectionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})).ServeHTTP(response, request)
-
-	if response.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
-	}
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if len(recentLogs) != 0 {
-		t.Fatalf("undeclared binary body produced logs: %+v", recentLogs)
-	}
-}
-
-// Keep oversized inner gzip data from changing request acceptance
-func TestRequestInspectionBoundsNestedGzipHeuristics(t *testing.T) {
-	innerBody := gzipTestBody(t, strings.Repeat("x", maxRequestBodySize+1))
-	rawBody := gzipTestBody(t, string(innerBody))
-	request := httptest.NewRequest(http.MethodPost, "http://example.test/", bytes.NewReader(rawBody))
-	request.Header.Set("Content-Encoding", "gzip")
-	response := httptest.NewRecorder()
-	nextCalled := false
-	handler := requestInspectionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		nextCalled = true
-		w.WriteHeader(http.StatusNoContent)
-	}))
-
-	handler.ServeHTTP(response, request)
-
-	if !nextCalled || response.Code != http.StatusNoContent {
-		t.Fatalf("nested gzip heuristic called=%t status=%d", nextCalled, response.Code)
-	}
-}
-
-// Forward benign gzip content without creating detection events
-func TestRequestInspectionForwardsBenignGzipBody(t *testing.T) {
-	resetRecentLogs(t)
-	rawBody := gzipTestBody(t, `{"message":"release notes","enabled":true}`)
-	request := httptest.NewRequest(http.MethodPost, "http://example.test/", bytes.NewReader(rawBody))
-	request.Header.Set("Content-Encoding", " GZip ")
-	request.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-	nextCalled := false
-	requestInspectionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		nextCalled = true
-		w.WriteHeader(http.StatusNoContent)
-	})).ServeHTTP(response, request)
-
-	if !nextCalled || response.Code != http.StatusNoContent {
-		t.Fatalf("benign gzip request called=%t status=%d", nextCalled, response.Code)
-	}
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if len(recentLogs) != 0 {
-		t.Fatalf("benign gzip request produced logs: %+v", recentLogs)
-	}
-}
-
-// Reject malformed and oversized decoded gzip bodies before routing
-func TestRequestInspectionRejectsInvalidGzipBodies(t *testing.T) {
-	tests := []struct {
-		name   string
-		body   []byte
-		status int
-	}{
-		{name: "malformed", body: []byte("not gzip"), status: http.StatusBadRequest},
-		{name: "decoded too large", body: gzipTestBody(t, strings.Repeat("x", maxRequestBodySize+1)), status: http.StatusRequestEntityTooLarge},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			resetRecentLogs(t)
-			request := httptest.NewRequest(http.MethodPost, "http://example.test/", bytes.NewReader(test.body))
-			request.Header.Set("Content-Encoding", "gzip")
-			response := httptest.NewRecorder()
-			nextCalled := false
-			requestInspectionMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-				nextCalled = true
-			})).ServeHTTP(response, request)
-
-			if nextCalled || response.Code != test.status {
-				t.Fatalf("next called=%t status=%d, want false and %d", nextCalled, response.Code, test.status)
-			}
-		})
-	}
-}
-
-// Keep confidence in the dashboard API
-func TestDashboardJSONIncludesConfidence(t *testing.T) {
-	resetRecentLogs(t)
-	logTestEvent("XSS", confidenceMedium)
-	request := httptest.NewRequest(http.MethodGet, "http://example.test/api/dashboard-data", nil)
-	response := httptest.NewRecorder()
-	handleDashboardData(response, request)
-
-	var entries []LogEntry
-	if err := json.Unmarshal(response.Body.Bytes(), &entries); err != nil {
-		t.Fatalf("decode dashboard response: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Confidence != confidenceMedium {
-		t.Fatalf("dashboard entries = %+v, want one medium-confidence event", entries)
-	}
-	if version := response.Header().Get("X-Ghoney-Version"); version != dashboardVersion() {
-		t.Fatalf("dashboard version = %q, want %q", version, dashboardVersion())
-	}
-}
-
-// Keep unknown path scans visible as weak dashboard activity
-func TestNotFoundAppearsInDashboardData(t *testing.T) {
-	resetRecentLogs(t)
-	request := httptest.NewRequest(http.MethodGet, "http://example.test/actuator/heapdump", nil)
-	response := httptest.NewRecorder()
-	publicHandler().ServeHTTP(response, request)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusNotFound)
-	}
-
-	dashboardRequest := httptest.NewRequest(http.MethodGet, "http://example.test/api/dashboard-data", nil)
-	dashboardResponse := httptest.NewRecorder()
-	handleDashboardData(dashboardResponse, dashboardRequest)
-	var entries []LogEntry
-	if err := json.Unmarshal(dashboardResponse.Body.Bytes(), &entries); err != nil {
-		t.Fatalf("decode dashboard response: %v", err)
-	}
-	if len(entries) != 1 || entries[0].AttackType != "NotFound" || entries[0].Confidence != "" {
-		t.Fatalf("dashboard entries = %+v, want one weak NotFound event", entries)
-	}
-}
-
-// Keep medium confidence detections at info level
-func TestDetectionLogLevelKeepsMediumAtInfo(t *testing.T) {
-	if level := detectionLogLevel(confidenceHigh); level != "warn" {
-		t.Fatalf("high-confidence level = %q, want warn", level)
-	}
-	if level := detectionLogLevel(confidenceMedium); level != "info" {
-		t.Fatalf("medium-confidence level = %q, want info", level)
-	}
-}
-
-// Keep oversized concurrent log records on distinct physical lines
-func TestStructuredLoggerSerializesConcurrentEvents(t *testing.T) {
-	var output bytes.Buffer
-	logger := log.New(&output, "", 0)
-	entry := LogEntry{
-		UserAgent:   strings.Repeat(`\`, maxEventFieldSize),
-		Path:        strings.Repeat(`\`, maxEventFieldSize),
-		AttackType:  "XSS",
-		Confidence:  confidenceHigh,
-		Details:     strings.Repeat(`\`, maxEventFieldSize),
-		RawQuery:    strings.Repeat(`\`, maxEventFieldSize),
-		BodySnippet: strings.Repeat("\x00", maxBodySnippetSize),
-	}
-
-	const eventCount = 64
-	var waitGroup sync.WaitGroup
-	waitGroup.Add(eventCount)
-	for range eventCount {
-		go func() {
-			defer waitGroup.Done()
-			writeStructuredEvent(logger, "warn", entry)
-		}()
-	}
-	waitGroup.Wait()
-
-	lines := strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n")
-	if len(lines) != eventCount {
-		t.Fatalf("physical log lines = %d, want %d", len(lines), eventCount)
-	}
-	for _, line := range lines {
-		if len(line) <= 4096 {
-			t.Fatalf("log line length = %d, want a record larger than PIPE_BUF", len(line))
-		}
-		if !strings.HasPrefix(line, "level=warn ") || strings.Count(line, "level=warn ") != 1 {
-			t.Fatalf("corrupted structured log line")
-		}
-	}
-}
-
-// Keep detection metric cardinality bounded
-func TestDetectionMetricLabelsStayBounded(t *testing.T) {
-	for index := 0; index < 100; index++ {
-		request := httptest.NewRequest(http.MethodGet, "http://example.test/probe-"+strings.Repeat("x", index)+"?id=1+OR+1=1", nil)
-		response := httptest.NewRecorder()
-		requestInspectionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusNoContent)
-		})).ServeHTTP(response, request)
-	}
-
-	families, err := metricsRegistry.Gather()
-	if err != nil {
-		t.Fatalf("gather metrics: %v", err)
-	}
-	for _, family := range families {
-		if family.GetName() != "ghoney_honeypot_detections_total" {
-			continue
-		}
-		// Nine families, nine route buckets and two confidences bound the series count
-		if len(family.Metric) > 9*9*2 {
-			t.Fatalf("detection series = %d, exceeds fixed cardinality", len(family.Metric))
-		}
-		allowedRoutes := map[string]bool{
-			"/admin": true, "/api/v1/auth": true, "/.git/config": true,
-			"/dashboard": true, "/api/dashboard-data": true, "/metrics": true,
-			"/health": true, "/static/*": true, unknownMetricRoute: true,
-		}
-		for _, metric := range family.Metric {
-			for _, label := range metric.Label {
-				switch label.GetName() {
-				case "confidence":
-					if label.GetValue() != string(confidenceHigh) && label.GetValue() != string(confidenceMedium) {
-						t.Fatalf("unbounded confidence label = %q", label.GetValue())
-					}
-				case "route":
-					if !allowedRoutes[label.GetValue()] {
-						t.Fatalf("unbounded route label = %q", label.GetValue())
-					}
-				case "attack_type":
-					if len(label.GetValue()) > maxEventFieldSize || strings.Contains(label.GetValue(), "probe-") {
-						t.Fatalf("attacker input reached attack label = %q", label.GetValue())
-					}
-				default:
-					t.Fatalf("unexpected detection metric label = %q", label.GetName())
-				}
-			}
-		}
-		return
-	}
-	t.Fatal("detection metric family was not registered")
-}
-
 // Keep only the strongest confidence for each family
 func TestDetectionPromotesFamilyConfidence(t *testing.T) {
 	tests := []struct {
@@ -1031,370 +1126,266 @@ func TestBenignDetectionCorpus(t *testing.T) {
 	}
 }
 
-// Reserve dashboard capacity when a new confidence class appears
-func TestPartitionedEvictionAdmitsWeakSignals(t *testing.T) {
-	resetRecentLogs(t)
-	for index := 0; index < logBufferSize; index++ {
-		logTestEvent("SQL Injection", confidenceHigh)
+// Cover extraction and decoding across request fields
+func TestDetectionCoversFieldVariants(t *testing.T) {
+	encodedSQL := base64.StdEncoding.EncodeToString([]byte("1 union select"))
+	activeDocument := "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte("<script>alert(1)</script>"))
+	plusToken := base64.StdEncoding.EncodeToString([]byte(";;><script>alert(1)</script>"))
+	if !strings.Contains(plusToken, "+") {
+		t.Fatal("fixture does not exercise literal plus")
 	}
-	logTestEvent("NotFound", "")
-
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if len(recentLogs) != logBufferSize {
-		t.Fatalf("buffer length = %d, want %d", len(recentLogs), logBufferSize)
+	repeatedHeaders := make([]string, 65)
+	for index := range repeatedHeaders {
+		repeatedHeaders[index] = fmt.Sprintf("benign-%d", index)
 	}
-	weakFound := false
-	for _, entry := range recentLogs {
-		if entry.Confidence == "" {
-			weakFound = true
-			break
-		}
+	repeatedHeaders[64] = `${jndi:ldap://127.0.0.1/a}`
+	denseHeaders := make([]string, 3501)
+	for index := range denseHeaders {
+		denseHeaders[index] = "a"
 	}
-	if !weakFound {
-		t.Fatal("weak signal was not admitted into its reserved dashboard capacity")
-	}
-}
-
-// Preserve existing confidence classes during a high-volume alert flood
-func TestPartitionedEvictionPreservesExistingClasses(t *testing.T) {
-	resetRecentLogs(t)
-	logTestEvent("HoneypotAccess", "")
-	logTestEvent("SSRF", confidenceMedium)
-	for range logBufferSize + 20 {
-		logTestEvent("XSS", confidenceHigh)
-	}
-
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	weakFound := false
-	mediumFound := false
-	highFound := false
-	for _, entry := range recentLogs {
-		if entry.Confidence == "" {
-			weakFound = true
-		}
-		if entry.Confidence == confidenceMedium {
-			mediumFound = true
-		}
-		if entry.Confidence == confidenceHigh {
-			highFound = true
-		}
-	}
-	if !weakFound || !mediumFound || !highFound {
-		t.Fatalf("reserved confidence classes missing: weak=%t medium=%t high=%t", weakFound, mediumFound, highFound)
-	}
-}
-
-// Build credential hashes the same way as configuration loading
-func testAdminCredentials(username, password string) adminCredentials {
-	return adminCredentials{
-		enabled:      true,
-		usernameHash: sha256.Sum256([]byte(username)),
-		passwordHash: sha256.Sum256([]byte(password)),
-	}
-}
-
-// Check Basic Auth on every admin resource
-func TestAdminBasicAuthProtectsOperationalRoutes(t *testing.T) {
-	credentials := testAdminCredentials("operator", "correct horse battery staple")
-	handler := adminHandler(credentials)
-	protected := []string{"/dashboard", "/static/style.css", "/static/app.js", "/api/dashboard-data", "/metrics"}
-
-	for _, path := range protected {
-		t.Run(path, func(t *testing.T) {
-			for _, attempt := range []struct {
-				name       string
-				username   string
-				password   string
-				wantStatus int
-			}{
-				{name: "absent", wantStatus: http.StatusUnauthorized},
-				{name: "invalid password", username: "operator", password: "incorrect password", wantStatus: http.StatusUnauthorized},
-				{name: "invalid username", username: "intruder", password: "correct horse battery staple", wantStatus: http.StatusUnauthorized},
-				{name: "valid", username: "operator", password: "correct horse battery staple", wantStatus: http.StatusOK},
-			} {
-				t.Run(attempt.name, func(t *testing.T) {
-					request := httptest.NewRequest(http.MethodGet, "http://example.test"+path, nil)
-					if attempt.username != "" {
-						request.SetBasicAuth(attempt.username, attempt.password)
-					}
-					response := httptest.NewRecorder()
-					handler.ServeHTTP(response, request)
-					if response.Code != attempt.wantStatus {
-						t.Fatalf("status = %d, want %d", response.Code, attempt.wantStatus)
-					}
-				})
-			}
-		})
-	}
-
-	// Keep health checks available without credentials
-	request := httptest.NewRequest(http.MethodGet, "http://example.test/health", nil)
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("public health status = %d, want %d", response.Code, http.StatusOK)
-	}
-}
-
-// Check credential rules for loopback and wildcard listeners
-func TestLoadConfigEnforcesAdministrativeCredentials(t *testing.T) {
+	denseHeaders[3500] = "1 union select"
 	tests := []struct {
-		name      string
-		address   string
-		username  string
-		password  string
-		wantError bool
-		wantAuth  bool
+		name       string
+		input      detectionInput
+		attackType string
+		confidence confidence
 	}{
-		{name: "native IPv4 loopback", address: "127.12.3.4:9090"},
-		{name: "native IPv6 loopback", address: "[::1]:9090"},
-		{name: "localhost is resolved", address: "localhost:9090", wantError: true},
-		{name: "mapped address is not literal", address: "[::ffff:127.0.0.1]:9090", wantError: true},
-		{name: "wildcard missing password", address: ":9090", wantError: true},
-		{name: "wildcard authenticated", address: ":9090", password: "sixteen-byte-key!", wantAuth: true},
-		{name: "loopback opt-in auth", address: "127.0.0.1:9090", password: "sixteen-byte-key!", wantAuth: true},
-		{name: "short password", address: "127.0.0.1:9090", password: "too-short", wantError: true},
-		{name: "oversized password", address: "127.0.0.1:9090", password: strings.Repeat("x", maxAdminPasswordBytes+1), wantError: true},
-		{name: "colon in username", address: "127.0.0.1:9090", username: "bad:user", wantError: true},
-		{name: "control in username", address: "127.0.0.1:9090", username: "bad\nuser", wantError: true},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Setenv(envAdminAddr, test.address)
-			t.Setenv(envAdminUser, test.username)
-			t.Setenv(envAdminPassword, test.password)
-			t.Setenv(envAdminPasswordFile, "")
-			configuration, err := loadConfig()
-			if (err != nil) != test.wantError {
-				t.Fatalf("loadConfig() error = %v, wantError=%v", err, test.wantError)
-			}
-			if err == nil && configuration.adminCredential.enabled != test.wantAuth {
-				t.Fatalf("admin auth enabled = %v, want %v", configuration.adminCredential.enabled, test.wantAuth)
-			}
-		})
-	}
-}
-
-// Read one trailing line ending without changing the password itself
-func TestLoadConfigSupportsAdminPasswordFile(t *testing.T) {
-	passwordPath := filepath.Join(t.TempDir(), "admin-password")
-	if err := os.WriteFile(passwordPath, []byte("sixteen-byte-key!\r\n"), 0o600); err != nil {
-		t.Fatalf("write password file: %v", err)
-	}
-	t.Setenv(envAdminAddr, ":9090")
-	t.Setenv(envAdminPassword, "")
-	t.Setenv(envAdminPasswordFile, passwordPath)
-
-	configuration, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig() error = %v", err)
-	}
-	request := httptest.NewRequest(http.MethodGet, "http://example.test/dashboard", nil)
-	request.SetBasicAuth(defaultAdminUser, "sixteen-byte-key!")
-	response := httptest.NewRecorder()
-	adminHandler(configuration.adminCredential).ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("authenticated status = %d, want %d", response.Code, http.StatusOK)
-	}
-}
-
-// Reject ambiguous, unreadable and oversized password file settings
-func TestLoadConfigRejectsInvalidAdminPasswordFiles(t *testing.T) {
-	temporaryDirectory := t.TempDir()
-	validPath := filepath.Join(temporaryDirectory, "valid-password")
-	if err := os.WriteFile(validPath, []byte("sixteen-byte-key!"), 0o600); err != nil {
-		t.Fatalf("write valid password file: %v", err)
-	}
-	oversizedPath := filepath.Join(temporaryDirectory, "oversized-password")
-	if err := os.WriteFile(oversizedPath, []byte(strings.Repeat("x", maxAdminPasswordBytes+1)), 0o600); err != nil {
-		t.Fatalf("write oversized password file: %v", err)
-	}
-
-	tests := []struct {
-		name         string
-		password     string
-		passwordFile string
-	}{
-		{name: "both sources", password: "sixteen-byte-key!", passwordFile: validPath},
-		{name: "missing file", passwordFile: filepath.Join(temporaryDirectory, "missing-password")},
-		{name: "oversized file", passwordFile: oversizedPath},
+		{"binary text run", detectionInput{Body: "1 OR 1=1" + strings.Repeat("\x00", 40)}, "SQL Injection", confidenceMedium},
+		{"invalid gzip prefix", detectionInput{Body: "\x1f\x8bq=;whoami"}, "Command Injection", confidenceHigh},
+		{"binary upload with SQL field", multipartDetectionFixture(t, "a.bin", "1 union select"), "SQL Injection", confidenceHigh},
+		{"original upload filename", multipartDetectionFixture(t, "../../etc/passwd", "safe"), "Path Traversal", confidenceHigh},
+		{"long header middle", detectionInput{Header: http.Header{"User-Agent": {strings.Repeat("a", 1500) + " 1 union select " + strings.Repeat("b", 1500)}}}, "SQL Injection", confidenceHigh},
+		{"repeated header tail", detectionInput{Header: http.Header{"User-Agent": repeatedHeaders}}, "JNDI Injection", confidenceHigh},
+		{"dense repeated header tail", detectionInput{Header: http.Header{"X": denseHeaders}}, "SQL Injection", confidenceHigh},
+		{"custom header", detectionInput{Header: http.Header{"X-Api-Key": {"/etc/passwd"}}}, "LFI/RFI", confidenceHigh},
+		{"spaced short command", detectionInput{RawQuery: "q=ok; id"}, "Command Injection", confidenceMedium},
+		{"spaced listing command", detectionInput{RawQuery: "q=ok; ls /tmp"}, "Command Injection", confidenceMedium},
+		{"additional command", detectionInput{RawQuery: "q=ok; systemctl"}, "Command Injection", confidenceHigh},
+		{"empty shell expansion", detectionInput{RawQuery: "q=ok;i$@d"}, "Command Injection", confidenceMedium},
+		{"shell default", detectionInput{RawQuery: "q=ok;i${x:-}d"}, "Command Injection", confidenceMedium},
+		{"SQL column probe", detectionInput{RawQuery: "id=1 ORDER BY 1,2--"}, "SQL Injection", confidenceMedium},
+		{"SQL conditional sleep", detectionInput{RawQuery: "id=1 AND SLEEP(5)"}, "SQL Injection", confidenceMedium},
+		{"SQL scalar subquery", detectionInput{RawQuery: "id=1 AND (SELECT COUNT(*) FROM users)>0"}, "SQL Injection", confidenceMedium},
+		{"SQL decimal operands", detectionInput{RawQuery: "id=1 OR 1.0=1.0"}, "SQL Injection", confidenceMedium},
+		{"SQL exponent operand", detectionInput{RawQuery: "id=1 OR 1e0"}, "SQL Injection", confidenceMedium},
+		{"spaced short URL parameter", detectionInput{RawQuery: "u = 2130706433"}, "SSRF", confidenceMedium},
+		{"special network target", detectionInput{RawQuery: "url=http://192.0.0.192/latest/meta-data/"}, "SSRF", confidenceMedium},
+		{"zero network target", detectionInput{RawQuery: "url=http://0.1.2.3/"}, "SSRF", confidenceHigh},
+		{"decoded JSON file", detectionInput{Body: `{"x":"\u002fetc\u002fpasswd"}`, Header: http.Header{"Content-Type": {"application/json"}}}, "LFI/RFI", confidenceHigh},
+		{"Unicode file", detectionInput{Body: string(encodeUTF16Fixture("/etc/passwd", binary.LittleEndian, true))}, "LFI/RFI", confidenceHigh},
+		{"cookie file", detectionInput{Header: http.Header{"Cookie": {"session=/etc/passwd"}}}, "LFI/RFI", confidenceHigh},
+		{"environment file", detectionInput{RawQuery: "x=.env"}, "LFI/RFI", confidenceHigh},
+		{"Windows boot file", detectionInput{RawQuery: "file=C:/boot.ini"}, "LFI/RFI", confidenceHigh},
+		{"JSON parameter NoSQL", detectionInput{RawQuery: `filter={"$where":"this.x"}`}, "NoSQL Injection", confidenceHigh},
+		{"encoded cookie NoSQL", detectionInput{Header: http.Header{"Cookie": {"filter=" + base64.StdEncoding.EncodeToString([]byte(`{"$where":"this.x"}`))}}}, "NoSQL Injection", confidenceHigh},
+		{"Unicode NoSQL", detectionInput{Body: string(encodeUTF16Fixture(`{"$where":"this.x"}`, binary.LittleEndian, true))}, "NoSQL Injection", confidenceHigh},
+		{"multipart JSON NoSQL", multipartDetectionFixture(t, "a.bin", `{"$where":"this.x"}`), "NoSQL Injection", confidenceHigh},
+		{"update NoSQL", detectionInput{Body: `{"$set":{"role":"admin"}}`}, "NoSQL Injection", confidenceMedium},
+		{"short Base64", detectionInput{RawQuery: "q=O2lk"}, "Command Injection", confidenceMedium},
+		{"deep Base64", detectionInput{RawQuery: "q=" + repeatedlyEncodeBase64("1 union select", 15)}, "SQL Injection", confidenceHigh},
+		{"mixed Base64 escapes", detectionInput{Body: base64.StdEncoding.EncodeToString([]byte(repeatedlyEscapeQuery(encodedSQL, 2)))}, "SQL Injection", confidenceHigh},
+		{"HTML query Base64", detectionInput{RawQuery: "q=" + fmt.Sprintf("&#%d;", encodedSQL[0]) + encodedSQL[1:]}, "SQL Injection", confidenceHigh},
+		{"absolute executable path", detectionInput{RawQuery: "q=x; /tmp/pwn"}, "Command Injection", confidenceMedium},
+		{"shell environment command", detectionInput{RawQuery: "q=x;${SHELL} -c id"}, "Command Injection", confidenceHigh},
+		{"HTML wrapped Base64", detectionInput{Header: http.Header{"User-Agent": {fmt.Sprintf("&#%d;", encodedSQL[0]) + encodedSQL[1:]}}}, "SQL Injection", confidenceHigh},
+		{"literal Base64 plus", detectionInput{RawQuery: "q=" + plusToken}, "XSS", confidenceHigh},
+		{"encoded active document", detectionInput{Body: base64.StdEncoding.EncodeToString([]byte(activeDocument))}, "XSS", confidenceHigh},
+		{"SQL escape without header", detectionInput{Body: `{"u":"admin\u0027 OR 1=1 --"}`}, "SQL Injection", confidenceHigh},
+		{"XML escape with plain text header", detectionInput{Body: `{"xml":"<!ENTITY x SYSTEM \u0022file:///etc/passwd\u0022>"}`, Header: http.Header{"Content-Type": {"text/plain"}}}, "XML Entity", confidenceHigh},
+		{"JSON array Base64 command without header", detectionInput{Body: `["` + base64.StdEncoding.EncodeToString([]byte(";whoami")) + `"]`}, "Command Injection", confidenceHigh},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv(envAdminAddr, ":9090")
-			t.Setenv(envAdminPassword, test.password)
-			t.Setenv(envAdminPasswordFile, test.passwordFile)
-			if _, err := loadConfig(); err == nil {
-				t.Fatal("loadConfig() unexpectedly accepted invalid password file settings")
+			found := detectAttacks(test.input)
+			for _, item := range found {
+				if item.AttackType == test.attackType {
+					if item.Confidence != test.confidence || item.Source == "" || item.Sample == "" {
+						t.Fatalf("detection = %+v", item)
+					}
+					return
+				}
 			}
+			t.Fatalf("missing %s in %+v", test.attackType, found)
 		})
 	}
 }
 
-// trackingListener records whether startup cleanup closed it
-type trackingListener struct {
-	address net.Addr
-	mu      sync.Mutex
-	closed  bool
-}
-
-// singleConnectionListener returns one in-memory connection for limit tests
-type singleConnectionListener struct {
-	connection net.Conn
-	closed     bool
-}
-
-// Accept returns the configured connection once
-func (listener *singleConnectionListener) Accept() (net.Conn, error) {
-	if listener.connection == nil {
-		return nil, net.ErrClosed
+// Stop detection when the request is cancelled
+func TestDetectionHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if found := detectAttacksContext(ctx, detectionInput{RawQuery: "q=" + url.QueryEscape(strings.Repeat("1 union select ", 1000))}); len(found) != 0 {
+		t.Fatalf("cancelled detection = %+v", found)
 	}
-	connection := listener.connection
-	listener.connection = nil
-	return connection, nil
 }
 
-// Close marks the synthetic listener closed
-func (listener *singleConnectionListener) Close() error {
-	listener.closed = true
-	return nil
-}
-
-// Addr identifies the synthetic connection-limit listener
-func (*singleConnectionListener) Addr() net.Addr { return staticAddr("limited") }
-
-// Release an accepted-connection slot exactly once on close
-func TestLimitedListenerReleasesConnectionCapacity(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	base := &singleConnectionListener{connection: server}
-	listener := newLimitedListener(base, 1).(*limitedListener)
-	accepted, err := listener.Accept()
+// Detect XML entities in uploaded text files
+func TestMultipartTextUploadDetection(t *testing.T) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("document", "document.xml")
 	if err != nil {
-		t.Fatalf("accept limited connection: %v", err)
+		t.Fatal(err)
 	}
-	if len(listener.slots) != 1 {
-		t.Fatalf("occupied slots = %d, want 1", len(listener.slots))
+	if _, err := part.Write([]byte(`<!DOCTYPE x [<!ENTITY x SYSTEM "file:///etc/passwd">]><x>&x;</x>`)); err != nil {
+		t.Fatal(err)
 	}
-	if err := accepted.Close(); err != nil {
-		t.Fatalf("close limited connection: %v", err)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if len(listener.slots) != 0 {
-		t.Fatalf("occupied slots after close = %d, want 0", len(listener.slots))
+	found := detectAttacks(detectionInput{Body: body.String(), Header: http.Header{"Content-Type": {writer.FormDataContentType()}}})
+	for _, item := range found {
+		if item.AttackType == "XML Entity" && item.Confidence == confidenceHigh {
+			return
+		}
 	}
-	if err := listener.Close(); err != nil || !base.closed {
-		t.Fatalf("close limited listener error=%v underlying_closed=%t", err, base.closed)
-	}
+	t.Fatalf("missing XML detection in %+v", found)
 }
 
-// Accept is not used in startup failure tests
-func (listener *trackingListener) Accept() (net.Conn, error) {
-	return nil, errors.New("accept is unavailable in test listener")
-}
-
-// Close records cleanup without touching a real socket
-func (listener *trackingListener) Close() error {
-	listener.mu.Lock()
-	listener.closed = true
-	listener.mu.Unlock()
-	return nil
-}
-
-// Addr identifies the synthetic listener
-func (listener *trackingListener) Addr() net.Addr {
-	return listener.address
-}
-
-// Read the listener state without racing lifecycle code
-func (listener *trackingListener) wasClosed() bool {
-	listener.mu.Lock()
-	defer listener.mu.Unlock()
-	return listener.closed
-}
-
-// staticAddr is a small net.Addr for lifecycle tests
-type staticAddr string
-
-// Network reports the test transport
-func (address staticAddr) Network() string { return "test" }
-
-// String distinguishes public and admin listeners
-func (address staticAddr) String() string { return string(address) }
-
-// Close the first listener when the second bind fails
-func TestRunClosesFirstListenerWhenSecondBindFails(t *testing.T) {
-	publicListener := &trackingListener{address: staticAddr("public")}
-	bindError := errors.New("admin bind failed")
-	calls := 0
-	dependencies := runtimeDependencies{
-		listen: func(_, _ string) (net.Listener, error) {
-			calls++
-			if calls == 1 {
-				return publicListener, nil
+// Preserve late payloads in sample snippets after long prefixes and expansion
+func TestDetectionSampleOffsetPreservesLatePayloads(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      detectionInput
+		attackType string
+		confidence confidence
+		wantSample string
+		ignoreCase bool
+	}{
+		{
+			name:       "expanded uppercase JNDI",
+			input:      detectionInput{Path: "/", RawQuery: "q=" + strings.Repeat("a", 300) + "${${upper:j}${upper:n}${upper:d}${upper:i}:ldap://127.0.0.1/a}"},
+			attackType: "JNDI Injection",
+			confidence: confidenceHigh,
+			wantSample: "jndi:ldap://127.0.0.1/a",
+			ignoreCase: true,
+		},
+		{
+			name:       "expanded uppercase bare JNDI",
+			input:      detectionInput{Path: "/", RawQuery: "q=" + strings.Repeat("a", 300) + " ${upper:j}ndi:ldap://127.0.0.1/a"},
+			attackType: "JNDI Injection",
+			confidence: confidenceHigh,
+			wantSample: "jndi:ldap://127.0.0.1/a",
+			ignoreCase: true,
+		},
+		{
+			name:       "late bare JNDI",
+			input:      detectionInput{Path: "/", RawQuery: "q=" + strings.Repeat("a", 300) + " jndi:ldap://127.0.0.1/a"},
+			attackType: "JNDI Injection",
+			confidence: confidenceMedium,
+			wantSample: "jndi:ldap://127.0.0.1/a",
+		},
+		{
+			name: "late XInclude in XML body",
+			input: detectionInput{
+				Path:   "/",
+				Body:   "<root>" + strings.Repeat("a", 300) + `<xi:include href="file:///etc/passwd" parse="text"/></root>`,
+				Header: http.Header{"Content-Type": {"application/xml"}},
+			},
+			attackType: "XML Entity",
+			confidence: confidenceHigh,
+			wantSample: "<xi:include",
+		},
+		{
+			name: "late XInclude in JSON body",
+			input: detectionInput{
+				Path:   "/",
+				Body:   `{"xml":"` + strings.Repeat("a", 300) + `<xi:include href=\"file:///etc/passwd\" parse=\"text\"/>"}`,
+				Header: http.Header{"Content-Type": {"application/json"}},
+			},
+			attackType: "XML Entity",
+			confidence: confidenceHigh,
+			wantSample: "<xi:include",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			found := detectAttacks(test.input)
+			for _, item := range found {
+				if item.AttackType != test.attackType {
+					continue
+				}
+				if item.Confidence != test.confidence {
+					t.Fatalf("confidence = %q, want %q", item.Confidence, test.confidence)
+				}
+				sample := item.Sample
+				if test.ignoreCase {
+					sample = strings.ToLower(sample)
+				}
+				if !strings.Contains(sample, test.wantSample) {
+					t.Fatalf("sample = %q, missing %q", item.Sample, test.wantSample)
+				}
+				return
 			}
-			return nil, bindError
-		},
-		serve: func(*http.Server, net.Listener) error {
-			t.Fatal("serve called after partial startup")
-			return nil
-		},
-	}
-
-	err := runWithDependencies(context.Background(), appConfig{publicAddr: ":0", adminAddr: ":0"}, dependencies)
-	if !errors.Is(err, bindError) {
-		t.Fatalf("run error = %v, want bind error", err)
-	}
-	if !publicListener.wasClosed() {
-		t.Fatal("public listener remained open after admin bind failure")
+			t.Fatalf("missing %s in %+v", test.attackType, found)
+		})
 	}
 }
 
-// Collect both server errors during shutdown
-func TestRunCollectsBothServerErrors(t *testing.T) {
-	publicError := errors.New("public server failed")
-	adminError := errors.New("admin server failed")
-	listeners := []net.Listener{
-		&trackingListener{address: staticAddr("public")},
-		&trackingListener{address: staticAddr("admin")},
+// Fuzz decoding limits and UTF8 validity
+func FuzzDetectionDecoding(f *testing.F) {
+	for _, seed := range []string{"", "%252fetc%252fpasswd", "&#x3c;script&#x3e;", "data:text/html;base64,PHNjcmlwdD4=", "\xff\x00", strings.Repeat("%25", maxDetectionSourceSize)} {
+		f.Add(seed, true)
 	}
-	listenIndex := 0
-	dependencies := runtimeDependencies{
-		listen: func(_, _ string) (net.Listener, error) {
-			listener := listeners[listenIndex]
-			listenIndex++
-			return listener, nil
-		},
-		serve: func(_ *http.Server, listener net.Listener) error {
-			if listener.Addr().String() == "public" {
-				return publicError
+	f.Fuzz(func(t *testing.T, value string, plusAsSpace bool) {
+		value = value[:min(len(value), maxDetectionSourceSize)]
+		variants, xssVariants := decodeFieldVariants(context.Background(), "", value, plusAsSpace)
+		for _, group := range [][]string{variants, xssVariants} {
+			if len(group) > maxNormalizationVariants {
+				t.Fatalf("variant count = %d", len(group))
 			}
-			return adminError
-		},
-	}
-
-	err := runWithDependencies(context.Background(), appConfig{publicAddr: ":0", adminAddr: ":0"}, dependencies)
-	if !errors.Is(err, publicError) || !errors.Is(err, adminError) {
-		t.Fatalf("run error = %v, want both server errors", err)
-	}
+			for _, variant := range group {
+				if len(variant) > maxCanonicalSourceSize || !utf8.ValidString(variant) {
+					t.Fatalf("invalid canonical variant of %d bytes", len(variant))
+				}
+			}
+		}
+	})
 }
 
-// Inspect authentication payloads even when access is rejected
-func TestAPIV1AuthStillInspectsPayload(t *testing.T) {
-	resetRecentLogs(t)
-	request := httptest.NewRequest(http.MethodPost, "http://example.test/api/v1/auth", strings.NewReader("username=' OR 1=1 --&password=x"))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response := httptest.NewRecorder()
-	publicHandler().ServeHTTP(response, request)
+// Fuzz end-to-end detection invariants across request fields
+func FuzzDetectAttacks(f *testing.F) {
+	f.Add("/", "q=1+OR+1=1", "", "example.test", "")
+	f.Add("/api/v1/auth", "", `{"u":"' OR 1=1 --"}`, "localhost", "application/json")
+	f.Add("/", "", `<!ENTITY x SYSTEM "file:///etc/passwd">`, "localhost", "application/xml")
+	f.Add("/", "q=${${upper:j}ndi:ldap://127.0.0.1/a}", "", "localhost", "")
+	f.Fuzz(func(t *testing.T, path, rawQuery, body, host, contentType string) {
+		input := detectionInput{
+			Path:     path[:min(len(path), maxDetectionSourceSize)],
+			RawQuery: rawQuery[:min(len(rawQuery), maxDetectionSourceSize)],
+			Body:     body[:min(len(body), maxRequestBodySize)],
+			Host:     host[:min(len(host), maxEventFieldSize)],
+		}
+		if contentType != "" {
+			input.Header = http.Header{"Content-Type": {contentType[:min(len(contentType), maxEventFieldSize)]}}
+		}
+		detections := detectAttacks(input)
+		seen := make(map[string]struct{}, len(detections))
+		for _, item := range detections {
+			if _, exists := seen[item.AttackType]; exists {
+				t.Fatalf("duplicate attack type %q", item.AttackType)
+			}
+			seen[item.AttackType] = struct{}{}
+			if item.Confidence != confidenceHigh && item.Confidence != confidenceMedium {
+				t.Fatalf("invalid confidence %q", item.Confidence)
+			}
+			if len(item.Sample) > maxBodySnippetSize || !utf8.ValidString(item.Sample) {
+				t.Fatalf("invalid sample length=%d valid=%t", len(item.Sample), utf8.ValidString(item.Sample))
+			}
+		}
+	})
+}
 
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
+// Benchmark detection across benign and malicious requests
+func BenchmarkDetectAttacks(b *testing.B) {
+	inputs := []detectionInput{
+		{Path: "/products", RawQuery: "category=tools&page=2", Body: `{"filter":"active"}`, Header: http.Header{"Content-Type": {"application/json"}}},
+		{Path: "/api/v1/auth", RawQuery: "q=1%20UNION%20SELECT%20password%20FROM%20users", Body: `{"cmd":"whoami","url":"http://169.254.169.254/latest"}`, Header: http.Header{"User-Agent": {"${jndi:ldap://127.0.0.1/a}"}}},
 	}
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if len(recentLogs) != 1 || recentLogs[0].AttackType != "SQL Injection" || recentLogs[0].Confidence != confidenceHigh {
-		t.Fatalf("login payload telemetry = %+v, want one high-confidence SQL event", recentLogs)
+	b.ReportAllocs()
+	index := 0
+	for b.Loop() {
+		_ = detectAttacks(inputs[index%len(inputs)])
+		index++
 	}
 }

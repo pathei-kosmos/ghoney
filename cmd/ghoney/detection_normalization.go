@@ -8,11 +8,12 @@ import (
 	"encoding/json"
 	"html"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -90,7 +91,7 @@ func buildDetectionSourcesContext(ctx context.Context, input detectionInput) []d
 	if decoded, ok := decodeUnicodeText([]byte(body)); ok {
 		appendSource("decoded Unicode body", "", decoded, false)
 	}
-	if isJSONContentType(contentType) {
+	if isJSONContentType(contentType) || looksLikeJSONBody(body) {
 		if decoded, ok := decodeJSONStringLiterals(body); ok {
 			appendSource("decoded JSON body", "", decoded, false)
 		}
@@ -103,13 +104,8 @@ func buildDetectionSourcesContext(ctx context.Context, input detectionInput) []d
 	}
 	appendSource("Host header", "", input.Host, false)
 	// Sort headers for consistent match selection
-	names := make([]string, 0, len(input.Header))
-	for name := range input.Header {
-		names = append(names, name)
-	}
-	sort.Strings(names)
 	headerBudget := maxDetectionSourceSize
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(input.Header)) {
 		for _, value := range input.Header[name] {
 			// A valid HTTP field needs only a colon and CRLF beyond its name and value
 			headerBudget -= len(name) + 3
@@ -167,6 +163,15 @@ func isJSONContentType(contentType string) bool {
 	return contentType == "application/json" || strings.HasSuffix(contentType, "+json")
 }
 
+// Recognize valid JSON objects or arrays even without a JSON Content-Type header
+func looksLikeJSONBody(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	return json.Valid([]byte(trimmed))
+}
+
 // Recognize multipart forms and leave malformed values to the raw scanner
 func isMultipartContentType(contentType string) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
@@ -221,12 +226,7 @@ func collectJSONFields(value any, key string, fields *[]detectionField) {
 	case string:
 		*fields = append(*fields, detectionField{key: key, value: typed})
 	case map[string]any:
-		keys := make([]string, 0, len(typed))
-		for childKey := range typed {
-			keys = append(keys, childKey)
-		}
-		sort.Strings(keys)
-		for _, childKey := range keys {
+		for _, childKey := range slices.Sorted(maps.Keys(typed)) {
 			collectJSONFields(typed[childKey], childKey, fields)
 		}
 	case []any:
@@ -432,7 +432,7 @@ func looksLikeUTF16(value []byte, order binary.ByteOrder) bool {
 	}
 	units := min(len(value)/2, 32)
 	zeros := 0
-	for index := 0; index < units; index++ {
+	for index := range units {
 		unit := order.Uint16(value[index*2:])
 		if unit <= 0x7f {
 			zeros++
@@ -445,7 +445,7 @@ func looksLikeUTF16(value []byte, order binary.ByteOrder) bool {
 func looksLikeUTF32(value []byte, order binary.ByteOrder) bool {
 	units := min(len(value)/4, 16)
 	ascii := 0
-	for index := 0; index < units; index++ {
+	for index := range units {
 		if order.Uint32(value[index*4:]) <= 0x7f {
 			ascii++
 		}

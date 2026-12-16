@@ -7,6 +7,7 @@ LICENSE
 seccomp.json
 
 # Exclude local tooling and build output
+/ghoney
 .idea
 .vscode
 **/*_test.go

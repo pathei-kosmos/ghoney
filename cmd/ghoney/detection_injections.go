@@ -417,7 +417,7 @@ func firstJNDIMatch(sources []detectionSource) (detectionMatch, confidence) {
 			}
 			candidate := variant
 			changed := false
-			for pass := 0; pass < maxJNDIExpansionPasses; pass++ {
+			for range maxJNDIExpansionPasses {
 				expanded := expandInnermostJNDILookups(candidate)
 				expanded = jndiCaseLookupRegex.ReplaceAllString(expanded, "$1")
 				expanded = jndiDefaultLookupRegex.ReplaceAllString(expanded, "$1")
@@ -428,11 +428,18 @@ func firstJNDIMatch(sources []detectionSource) (detectionMatch, confidence) {
 				candidate = expanded
 				changed = true
 			}
-			if jndiLookupRegex.MatchString(candidate) || changed && jndiExpandedLookupRegex.MatchString(candidate) {
-				return evidenceMatch(source.name, candidate, max(0, strings.Index(candidate, "jndi"))), confidenceHigh
+			if location := jndiLookupRegex.FindStringIndex(candidate); location != nil {
+				return evidenceMatch(source.name, candidate, location[0]), confidenceHigh
 			}
-			if mediumSource.source == "" && jndiProtocolRegex.MatchString(candidate) {
-				mediumSource = evidenceMatch(source.name, candidate, max(0, strings.Index(candidate, "jndi")))
+			if changed {
+				if location := jndiExpandedLookupRegex.FindStringIndex(candidate); location != nil {
+					return evidenceMatch(source.name, candidate, location[0]), confidenceHigh
+				}
+			}
+			if mediumSource.source == "" {
+				if location := jndiProtocolRegex.FindStringIndex(candidate); location != nil {
+					mediumSource = evidenceMatch(source.name, candidate, location[0])
+				}
 			}
 		}
 	}
@@ -502,8 +509,8 @@ func jndiLookupFragment(body string) (string, bool) {
 	if _, fallback, found := strings.Cut(argument, ":-"); found {
 		return strings.TrimSpace(fallback), true
 	}
-	if strings.HasPrefix(argument, "-") {
-		return strings.TrimSpace(strings.TrimPrefix(argument, "-")), true
+	if after, ok := strings.CutPrefix(argument, "-"); ok {
+		return strings.TrimSpace(after), true
 	}
 	switch strings.ToLower(prefix) {
 	case "sys", "date", "main", "ctx", "env":

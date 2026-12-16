@@ -37,7 +37,7 @@ func randomToken(prefix string, byteCount int) (string, error) {
 // Serve the public sign in page
 func handleAdmin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w, r, http.MethodGet)
+		methodNotAllowed(w, r, "GET, HEAD")
 		return
 	}
 	http.ServeFileFS(w, r, staticAssets, "static/admin_login.html")
@@ -54,15 +54,9 @@ func handleAPIV1Auth(w http.ResponseWriter, _ *http.Request) {
 }
 
 // Serve a fake Git config under a reserved example domain
-func handleGitConfig(w http.ResponseWriter, r *http.Request) {
+func (a *app) handleGitConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w, r, http.MethodGet)
-		return
-	}
-	token, err := randomToken("glpat-", 15)
-	if err != nil {
-		log.Printf("level=error ts=%s msg=%q error=%q", time.Now().UTC().Format(time.RFC3339), "fake Git token generation failed", err.Error())
-		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		methodNotAllowed(w, r, "GET, HEAD")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -76,24 +70,18 @@ func handleGitConfig(w http.ResponseWriter, r *http.Request) {
 [credential]
 	helper = store
 # CI_DEPLOY_TOKEN = %s
-`, token); err != nil {
+`, a.gitConfigToken); err != nil {
 		log.Printf("level=error ts=%s msg=%q error=%q", time.Now().UTC().Format(time.RFC3339), "fake Git config response failed", err.Error())
 	}
 }
 
 // Return a snapshot with newest events first
-func handleDashboardData(w http.ResponseWriter, r *http.Request) {
+func (a *app) handleDashboardData(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		methodNotAllowed(w, r, "GET, HEAD")
 		return
 	}
-	logMutex.Lock()
-	logsCopy := make([]LogEntry, len(recentLogs))
-	for i, j := 0, len(recentLogs)-1; i < len(recentLogs); i, j = i+1, j-1 {
-		logsCopy[i] = recentLogs[j]
-	}
-	logMutex.Unlock()
+	logsCopy := a.recentLogsSnapshot()
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -103,10 +91,12 @@ func handleDashboardData(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Log unknown public traffic before returning 404
-func handleNotFound(w http.ResponseWriter, r *http.Request) {
-	body, _ := r.Context().Value(inspectedBodyKey{}).(string)
-	logRequestEvent("info", r, "NotFound", "Accessed undefined path", body, "", detectionMatch{})
+// Log unknown public traffic only when no attack was already recorded
+func (a *app) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	inspected, _ := r.Context().Value(inspectedRequestKey{}).(inspectedRequest)
+	if !inspected.detected {
+		a.logRequestEvent("info", r, "NotFound", "Accessed undefined path", inspected.body, "", detectionMatch{})
+	}
 	http.NotFound(w, r)
 }
 
@@ -120,8 +110,7 @@ func methodNotAllowed(w http.ResponseWriter, _ *http.Request, allowed string) {
 func embeddedFileHandler(path string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", http.MethodGet)
-			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			methodNotAllowed(w, r, "GET, HEAD")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -130,33 +119,32 @@ func embeddedFileHandler(path string) http.HandlerFunc {
 }
 
 // Assemble the public routes and their limits
-func publicHandler() http.Handler {
+func (a *app) publicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/admin", handleAdmin)
 	mux.HandleFunc("/api/v1/auth", handleAPIV1Auth)
-	mux.HandleFunc("/.git/config", handleGitConfig)
+	mux.HandleFunc("/.git/config", a.handleGitConfig)
 	mux.HandleFunc("/static/admin.css", embeddedFileHandler("static/admin.css"))
 	mux.HandleFunc("/static/admin-login.js", embeddedFileHandler("static/admin-login.js"))
-	mux.HandleFunc("/", handleNotFound)
+	mux.HandleFunc("/", a.handleNotFound)
 
-	handler := requestInspectionMiddleware(mux)
-	handler = concurrencyLimitMiddleware(maxConcurrentPublic, handler, http.HandlerFunc(handlePublicOverload))
-	handler = metricsMiddleware(handler)
+	handler := a.requestInspectionMiddleware(mux)
+	handler = concurrencyLimitMiddleware(maxConcurrentPublic, handler, http.HandlerFunc(a.handlePublicOverload))
+	handler = a.metricsMiddleware(handler)
 	handler = timeoutMiddleware(handler)
 	return securityHeadersMiddleware(handler)
 }
 
 // Assemble admin routes with public health checks
-func adminHandler(credentials adminCredentials) http.Handler {
+func (a *app) adminHandler(credentials adminCredentials) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/dashboard", embeddedFileHandler("static/dashboard.html"))
 	mux.HandleFunc("/static/style.css", embeddedFileHandler("static/style.css"))
 	mux.HandleFunc("/static/app.js", embeddedFileHandler("static/app.js"))
-	mux.HandleFunc("/api/dashboard-data", handleDashboardData)
+	mux.HandleFunc("/api/dashboard-data", a.handleDashboardData)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", http.MethodGet)
-			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			methodNotAllowed(w, r, "GET, HEAD")
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -164,12 +152,12 @@ func adminHandler(credentials adminCredentials) http.Handler {
 			log.Printf("level=error ts=%s msg=%q error=%q", time.Now().UTC().Format(time.RFC3339), "health response failed", err.Error())
 		}
 	})
-	mux.Handle("/metrics", promhttp.HandlerFor(metricsRegistry, promhttp.HandlerOpts{}))
+	mux.Handle("/metrics", promhttp.HandlerFor(a.metricsRegistry, promhttp.HandlerOpts{}))
 
 	var handler http.Handler = mux
 	handler = adminAuthMiddleware(credentials, handler)
-	handler = metricsMiddleware(handler)
 	handler = concurrencyLimitMiddleware(maxConcurrentAdmin, handler, nil)
+	handler = a.metricsMiddleware(handler)
 	handler = timeoutMiddleware(handler)
 	return securityHeadersMiddleware(handler)
 }

@@ -4,7 +4,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const FETCH_TIMEOUT_MS = 5000;
     const RANK_LIMIT = 6;
     const TOP_IP_LIMIT = 5;
-    const ATTACK_TYPE_LIMIT = 9;
+    const ATTACK_TYPE_LIMIT = 12;
     const INDICATOR_LIMIT = 16;
     // Match payload indicators in the browser
     const PAYLOAD_INDICATORS = [
@@ -51,6 +51,7 @@ document.addEventListener('DOMContentLoaded', () => {
         version: document.getElementById('app-version'),
         activitySummary: document.getElementById('activity-summary'),
         clearFilter: document.getElementById('clear-filter'),
+        activeFiltersList: document.getElementById('active-filters'),
         activity: document.getElementById('attack-log-body'),
         topIps: document.getElementById('top-ips-list'),
         topUas: document.getElementById('top-uas-list'),
@@ -59,6 +60,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     const summaryCards = [...document.querySelectorAll('[data-summary-view]')];
     let fetchInProgress = false;
+    let lastPayloadText = null;
     let currentLogs = [];
     let activeFilters = new Map();
     let summaryView = 'all';
@@ -302,7 +304,12 @@ document.addEventListener('DOMContentLoaded', () => {
             'JNDI Injection': 'JNDI Inj.',
             'NoSQL Injection': 'NoSQL Inj.',
             'HoneypotAccess': 'Honeypot',
-            'NotFound': 'Not Found'
+            'NotFound': 'Not Found',
+            'MalformedBody': 'Bad Body',
+            'LargeBody': 'Large Body',
+            'UnsupportedEncoding': 'Bad Enc.',
+            'InspectionTimeout': 'Timeout',
+            'Overload': 'Overload'
         };
         const cell = document.createElement('td');
         cell.dataset.label = 'Attack type';
@@ -542,7 +549,7 @@ document.addEventListener('DOMContentLoaded', () => {
             );
             const words = text.toLowerCase().match(/\$[a-z]{2,10}|\b[a-z][a-z0-9]{2,}\b/g) || [];
             new Set(words).forEach((word) => {
-                if (!ignored.has(word) && !coveredWords.has(word) && Number.isNaN(Number(word))) {
+                if (!ignored.has(word) && !coveredWords.has(word)) {
                     indicators.add(word);
                 }
             });
@@ -587,6 +594,73 @@ document.addEventListener('DOMContentLoaded', () => {
         elements.keywords.appendChild(fragment);
     }
 
+    // Format filter names to match the dashboard panels
+    function filterFieldLabel(field) {
+        const labels = {
+            ip: 'IP',
+            userAgent: 'UA',
+            attackType: 'Type',
+            keyword: 'Indicator'
+        };
+        return labels[field] || field;
+    }
+
+    // Format summary view names for active filter chips
+    function summaryViewLabel(view) {
+        const labels = {
+            unique: 'Unique sources',
+            high: 'High confidence',
+            latest: 'Last activity'
+        };
+        return labels[view] || view;
+    }
+
+    // Render removable chips for each active view or field filter
+    function renderActiveFilters() {
+        clear(elements.activeFiltersList);
+        if (summaryView === 'all' && activeFilters.size === 0) {
+            elements.activeFiltersList.hidden = true;
+            return;
+        }
+        elements.activeFiltersList.hidden = false;
+        const fragment = document.createDocumentFragment();
+        if (summaryView !== 'all') {
+            const label = summaryViewLabel(summaryView);
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'active-filter-chip';
+            chip.textContent = label;
+            chip.title = `Remove ${label}`;
+            chip.setAttribute('aria-label', `Remove filter ${label}`);
+            chip.addEventListener('click', () => {
+                summaryView = 'all';
+                renderDashboard(currentLogs);
+            });
+            fragment.appendChild(chip);
+        }
+        activeFilters.forEach((values, field) => {
+            const fieldLabel = filterFieldLabel(field);
+            values.forEach((value) => {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = 'active-filter-chip';
+                chip.textContent = `${fieldLabel}: ${value}`;
+                chip.title = `Remove ${fieldLabel}: ${value}`;
+                chip.setAttribute('aria-label', `Remove filter ${fieldLabel}: ${value}`);
+                chip.addEventListener('click', () => toggleFilter(field, value));
+                fragment.appendChild(chip);
+            });
+        });
+        elements.activeFiltersList.appendChild(fragment);
+    }
+
+    // Refresh relative timestamp and source from the latest event
+    function updateLastActivity() {
+        const newest = currentLogs[0];
+        elements.lastActivity.textContent = newest ? timeAgo(newest.timestamp) : 'None';
+        elements.lastSource.textContent = newest ? `From ${newest.ip || 'unknown source'}` : 'Awaiting traffic';
+    }
+
     // Refresh every panel from one API snapshot
     function renderDashboard(logs) {
         currentLogs = logs;
@@ -600,7 +674,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const mediumConfidence = logs.filter((log) => log.confidence === 'medium').length;
         const detections = logs.filter((log) => log.confidence === 'high' || log.confidence === 'medium');
         const uniqueIps = new Set(logs.map((log) => log.ip).filter(Boolean));
-        const newest = logs[0];
         const visibleLogs = filterLogs(logs);
         const filterCount = activeFilterCount();
 
@@ -608,8 +681,7 @@ document.addEventListener('DOMContentLoaded', () => {
         elements.uniqueIps.textContent = String(uniqueIps.size);
         elements.highConfidence.textContent = String(highConfidence);
         elements.mediumConfidence.textContent = `${mediumConfidence} medium confidence`;
-        elements.lastActivity.textContent = newest ? timeAgo(newest.timestamp) : 'None';
-        elements.lastSource.textContent = newest ? `From ${newest.ip || 'unknown source'}` : 'Awaiting traffic';
+        updateLastActivity();
         elements.clearFilter.hidden = filterCount === 0;
         elements.activitySummary.lastChild.textContent = filterCount > 0
             ? `${visibleLogs.length} of ${logs.length} events · ${filterCount} selected`
@@ -620,6 +692,7 @@ document.addEventListener('DOMContentLoaded', () => {
             card.setAttribute('aria-pressed', String(selected));
         });
 
+        renderActiveFilters();
         renderActivity(visibleLogs);
         renderRankedList(elements.topIps, countBy(logs, 'ip'), 'ip', TOP_IP_LIMIT);
         renderRankedList(elements.topUas, countBy(logs, 'userAgent'), 'userAgent');
@@ -650,6 +723,7 @@ document.addEventListener('DOMContentLoaded', () => {
             minute: '2-digit',
             second: '2-digit'
         }).format(new Date());
+        updateLastActivity();
     }
 
     // Avoid overlapping polls and reject malformed responses
@@ -668,11 +742,20 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!response.ok) {
                 throw new Error(`HTTP ${response.status}`);
             }
-            const logs = await response.json();
+            const payloadText = await response.text();
+            const version = response.headers.get('X-Ghoney-Version') || 'dev';
+            if (payloadText === lastPayloadText) {
+                elements.version.textContent = version;
+                updateLastActivity();
+                setConnectionStatus('Live');
+                return;
+            }
+            const logs = JSON.parse(payloadText);
             if (!Array.isArray(logs)) {
                 throw new Error('Unexpected API response');
             }
-            elements.version.textContent = response.headers.get('X-Ghoney-Version') || 'dev';
+            lastPayloadText = payloadText;
+            elements.version.textContent = version;
             renderDashboard(logs);
             setConnectionStatus('Live');
         } catch (error) {
